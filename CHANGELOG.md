@@ -17,6 +17,7 @@
   - GitHub API 匿名频率限制（403）或不可用时自动回退读取公开的 `/releases/latest` 与 `expanded_assets` 页面，提取最新版本与安装包链接；回退模式更新说明提示前往发布页。
   - 新增 `docs/AUTO_UPDATE.md`、`tests/test_updater.py`；README/使用说明/CHANGELOG 更新；版本 4.7.0。
   - 新增 `website/` 公开官网（GitHub Pages：https://yypdks1.github.io/WeChatBot-Desktop/），展示功能、界面、下载、自动更新说明、支持/联系二维码与常见问题。
+  - 官网视觉改为纯黑白 ChatGPT 网页风格：去掉绿色/暖色；界面截图与支持/联系二维码在官网资源中转为灰度；软件图标保持现有黑白图标。
 
 ## v4.6.2 (2026年12月18日)
 - **支持开发者 / 联系开发者**
