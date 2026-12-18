@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "WeChatBot"
 APP_DISPLAY_NAME = "WeChatBot"
-APP_VERSION = "4.6.1"
+APP_VERSION = "4.6.2"
 APP_ID = "WeChatBot.Desktop"
 
 _THIS_FILE = Path(__file__).resolve()

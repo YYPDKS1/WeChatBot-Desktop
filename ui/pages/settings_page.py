@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QTime, QTimer, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -86,7 +86,7 @@ from ui.widgets import (
 from ui.workers import run_task
 
 # --------------------------------------------------------------------------- constants
-PROJECT_URL = "https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE"
+PROJECT_URL = "https://github.com/YYPDKS1/WeChatBot-Desktop"
 KOURI_URL = "https://github.com/KouriChat/KouriChat"
 LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html"
 APP_TITLE = "WeChatBot Desktop"
@@ -3051,6 +3051,54 @@ class SettingsPage(QWidget):
         body.addLayout(links_grid)
         layout.addWidget(card)
 
+        # ---- support & contact (WeChat QR, 4.6.2)
+        card, body = self._new_card(
+            "heart",
+            "支持开发者 / 联系开发者",
+            "如果这个项目对你有帮助，可以自愿通过微信支持开发者；需要反馈、交流或合作，也可以扫码添加开发者微信（请简单说明来意）。",
+        )
+        qr_row = QHBoxLayout()
+        qr_row.setContentsMargins(0, 2, 0, 0)
+        qr_row.setSpacing(28)
+        qr_specs = (
+            ("wechat-support-qr.jpg", "微信支持开发者（自愿）",
+             "扫码后按需支持，完全自愿；不影响任何功能，也不代表购买服务。", "支持与联系"),
+            ("wechat-contact-qr.jpg", "联系开发者（微信）",
+             "扫码添加开发者微信；请简单说明来意（反馈 / 交流 / 合作）。", "支持与联系"),
+        )
+        self._qr_paths: dict[str, str] = {}
+        for image_name, title, desc, key in qr_specs:
+            qr_path = paths.resource_dir() / "assets" / image_name
+            self._qr_paths[key + image_name] = str(qr_path)
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(5)
+            qr_label = QLabel()
+            qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            qr_label.setFixedSize(190, 250)
+            qr_pix = QPixmap(str(qr_path))
+            if not qr_pix.isNull():
+                qr_label.setPixmap(qr_pix.scaled(190, 250, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            else:
+                qr_label.setText("二维码图片未找到")
+            col.addWidget(qr_label, 0, Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(make_label(title, "cardTitle"), 0, Qt.AlignmentFlag.AlignHCenter)
+            desc_label = make_label(desc, "hint", wrap=True)
+            desc_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            desc_label.setFixedWidth(230)
+            col.addWidget(desc_label, 0, Qt.AlignmentFlag.AlignHCenter)
+            open_btn = AppButton("打开二维码大图", "ghost", icon_name="external-link", icon_tone="secondary", icon_size=13, height=30)
+            open_btn.clicked.connect(lambda _=False, p=str(qr_path): self._open_local_asset(p))
+            col.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+            qr_row.addLayout(col)
+        qr_row.addStretch(1)
+        body.addLayout(qr_row)
+        body.addWidget(make_label(
+            "支持与联系均通过微信进行；开发者不会通过此渠道索要账号密码、验证码或 API Key。联系请简单说明来意。",
+            "hint", wrap=True,
+        ))
+        layout.addWidget(card)
+
         # ---- privacy
         card, body = self._new_card("shield-check", "隐私与数据", "DeepSeek API Key、提示词与聊天数据只保存在本机，不会上传到本应用以外的服务器。")
         privacy_points = (
@@ -3118,6 +3166,15 @@ class SettingsPage(QWidget):
         except Exception:
             pass
         self._open_url(fallback_url)
+
+    def _open_local_asset(self, path: str) -> None:
+        """Open a bundled image (e.g. support/contact QR) with the system viewer."""
+        try:
+            if Path(path).is_file() and bool(QDesktopServices.openUrl(QUrl.fromLocalFile(path))):
+                return
+        except Exception:
+            pass
+        self._toast("无法打开二维码图片，请查看安装目录的 assets 文件夹", "warning")
 
     def _open_data_dir(self) -> None:
         try:

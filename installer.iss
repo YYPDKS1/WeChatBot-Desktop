@@ -3,7 +3,7 @@
 ;   "%USERPROFILE%\AppData\Local\Programs\Inno Setup 7\ISCC.exe" installer.iss
 
 #define MyAppName "WeChatBot"
-#define MyAppVersion "4.6.1"
+#define MyAppVersion "4.6.2"
 #define MyAppPublisher "WeChatBot"
 #define MyAppURL "https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE"
 #define MyAppExeName "WeChatBot.exe"
@@ -24,7 +24,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=release
-OutputBaseFilename=WeChatBot_Setup_4.6.1
+OutputBaseFilename=WeChatBot_Setup_4.6.2
 SetupIconFile=assets\app.ico
 UninstallDisplayIcon={app}\WeChatBot.exe
 UninstallDisplayName=WeChatBot 微信聊天机器人
@@ -40,12 +40,12 @@ CloseApplications=yes
 RestartApplications=no
 AppMutex=WeChatBotDesktopMutex
 SetupLogging=yes
-VersionInfoVersion=4.6.1.0
+VersionInfoVersion=4.6.2.0
 VersionInfoCompany=WeChatBot
 VersionInfoDescription=WeChatBot 微信聊天机器人桌面版 安装程序
 VersionInfoProductName=WeChatBot
-VersionInfoProductVersion=4.6.1
-VersionInfoTextVersion=4.6.1
+VersionInfoProductVersion=4.6.2
+VersionInfoTextVersion=4.6.2
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -69,6 +69,8 @@ Source: "docs\PHOTO_REQUESTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 ; GPL-3.0 source for the modified wxbot.py compatibility layer.
 Source: "wxbot.py"; DestDir: "{app}\source"; Flags: ignoreversion
 Source: "assets\banner.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "assets\wechat-support-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "assets\wechat-contact-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\WeChatBot"; Filename: "{app}\WeChatBot.exe"; WorkingDir: "{app}"; Comment: "WeChatBot 微信聊天机器人"
