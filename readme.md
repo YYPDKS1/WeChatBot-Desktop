@@ -2,6 +2,9 @@
 
 > 一个原生 Windows 桌面应用：黑白极简、ChatGPT 风格的界面，把微信自动回复、角色提示词、记忆、提醒、角色论坛、日志和设置全部整合在**同一个 App** 里。不是网页版，不需要浏览器，也不需要分别启动后台和 Bot。
 
+> **在线官网**：https://yypdks1.github.io/WeChatBot-Desktop/　｜　**下载**：https://github.com/YYPDKS1/WeChatBot-Desktop/releases
+
+
 ![WeChatBot](assets/banner.png)
 
 ![界面预览](screenshots/overview.png)
@@ -89,6 +92,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/PHOTO_REQUESTS.md` | 4.6.1 自拍/照片/风景照/九宫格请求：原因、识别规则、外观一致、实际发送与限制 |
 | `docs/` | 功能与开发文档（微信兼容、自动朋友圈、活人感/全局记忆、好友申请、照片请求、本地图像生成、论坛后端等） |
 | `config_editor.py`、`diagnostic_standalone/` | 旧版 Web 配置器与诊断工具；其中 `config_editor.py` 与诊断脚本同时是 `wxautox4_wechatbot` 授权校验所需的项目标记文件，保留在根目录 |
+| `website/` | 公开官网静态页（GitHub Pages，源文件；发布到 `gh-pages` 分支） |
 | `screenshots/` | 界面截图（与源码同仓库，供 README 展示）；`release/`、`build/`、`dist/` 为构建产物，不随仓库提交 |
 
 ## 界面截图

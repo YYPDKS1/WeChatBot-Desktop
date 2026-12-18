@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://yypdks1.github.io/WeChatBot-Desktop/sitemap.xml

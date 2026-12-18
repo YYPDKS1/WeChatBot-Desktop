@@ -16,6 +16,7 @@
   - 忽略的版本自动检查时不打扰；手动检查仍提示；可在关于页取消忽略。检查失败时自动检查静默、手动检查提示原因。
   - GitHub API 匿名频率限制（403）或不可用时自动回退读取公开的 `/releases/latest` 与 `expanded_assets` 页面，提取最新版本与安装包链接；回退模式更新说明提示前往发布页。
   - 新增 `docs/AUTO_UPDATE.md`、`tests/test_updater.py`；README/使用说明/CHANGELOG 更新；版本 4.7.0。
+  - 新增 `website/` 公开官网（GitHub Pages：https://yypdks1.github.io/WeChatBot-Desktop/），展示功能、界面、下载、自动更新说明、支持/联系二维码与常见问题。
 
 ## v4.6.2 (2026年12月18日)
 - **支持开发者 / 联系开发者**
