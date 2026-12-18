@@ -166,6 +166,12 @@ ENABLE_SCHEDULED_RESTART = True
 RESTART_INTERVAL_HOURS = 2.0
 RESTART_INACTIVITY_MINUTES = 15
 
+# 自动检测更新（4.7.0）：启动时及每隔设定时间检查 GitHub Releases；只提示新版本，下载与安装由你确认，不会静默安装。
+# 检查需要联网访问 api.github.com（公开仓库 YYPDKS1/WeChatBot-Desktop）。
+ENABLE_AUTO_UPDATE = True
+UPDATE_CHECK_ON_STARTUP = True
+UPDATE_CHECK_INTERVAL_HOURS = 24
+
 # 强制移除括号当中的内容
 REMOVE_PARENTHESES = True
 

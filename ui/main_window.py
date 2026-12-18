@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
+import threading
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QEvent, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -23,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import contexts, data_ops, paths, store, workspaces
+from app import contexts, data_ops, paths, store, updater, workspaces
 from app.bot_runner import BotPreflightError, BotRunner
 from app.config_store import ensure_config_complete
 from ui.dialogs import alert, confirm, error, info
@@ -38,6 +40,7 @@ from ui.pages.reminders_page import RemindersPage
 from ui.pages.settings_page import SettingsPage
 from ui.pages.users_page import UsersPage
 from ui.theme import theme
+from ui.update_dialog import UpdateDialog
 from ui.widgets import (
     AppButton,
     ChatListItem,
@@ -49,6 +52,12 @@ from ui.widgets import (
     clear_layout,
     make_label,
 )
+
+
+class _UpdateBridge(QObject):
+    """Carries background update-check results back to the GUI thread."""
+
+    finished = Signal(dict, bool)
 
 
 class MainWindow(QMainWindow):
@@ -89,6 +98,160 @@ class MainWindow(QMainWindow):
         self._update_status_ui(self._status, force=True)
         self.refresh_recent()
         self._update_theme_button()
+        self._init_update_checker()
+
+    # ------------------------------------------------------------------ updater
+    def _init_update_checker(self) -> None:
+        self._update_checking = False
+        self._update_startup_checked = False
+        self._update_bridge = _UpdateBridge(self)
+        self._update_bridge.finished.connect(self._on_update_checked)
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(15 * 60 * 1000)
+        self._update_timer.timeout.connect(self._maybe_auto_check_updates)
+        self._update_timer.start()
+        # Delay the startup check so the window paints first.
+        self._update_start_timer = QTimer(self)
+        self._update_start_timer.setSingleShot(True)
+        self._update_start_timer.setInterval(3200)
+        self._update_start_timer.timeout.connect(self._maybe_auto_check_updates)
+        self._update_start_timer.start()
+
+    def _maybe_auto_check_updates(self) -> None:
+        """Auto check on startup (if enabled) and when the interval has elapsed."""
+        if os.environ.get("WECHATBOT_DISABLE_UPDATE_CHECK"):
+            return
+        try:
+            cfg = updater.auto_update_settings()
+        except Exception:
+            return
+        if not cfg.get("enabled"):
+            return
+        if not getattr(self, "_update_startup_checked", False):
+            self._update_startup_checked = True
+            self._update_start_timer_ran = True
+            if not cfg.get("on_startup", True):
+                return
+        try:
+            if not updater.should_auto_check(cfg.get("interval_hours", updater.DEFAULT_INTERVAL_HOURS)):
+                return
+        except Exception:
+            return
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual: bool = False) -> None:
+        """Check GitHub Releases in the background; safe to call from UI buttons."""
+        if getattr(self, "_update_checking", False):
+            if manual:
+                self.show_toast("正在检查更新，请稍候…", "info")
+            return
+        self._update_checking = True
+        if manual:
+            self.show_toast("正在检查更新…", "info")
+        bridge = self._update_bridge
+
+        def _worker() -> None:
+            try:
+                result = updater.check_for_update(record=True)
+            except Exception as exc:
+                result = updater.error_result(exc)
+            try:
+                bridge.finished.emit(result, bool(manual))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="UpdateChecker", daemon=True).start()
+
+    def _on_update_checked(self, result: Any, manual: bool = False) -> None:
+        self._update_checking = False
+        if not isinstance(result, dict):
+            result = updater.error_result("更新检查返回异常")
+        try:
+            refresh = getattr(self.settings_page, "refresh_update_status", None)
+            if callable(refresh):
+                refresh()
+        except Exception:
+            pass
+        status = str(result.get("status") or "")
+        latest = str(result.get("latest_version") or "")
+        try:
+            state = updater.load_update_state()
+        except Exception:
+            state = {}
+        ignored = str(state.get("ignored_version") or "")
+        if status == "error":
+            if manual:
+                alert(
+                    self,
+                    "检查更新失败",
+                    f"无法检查更新：{result.get('error') or '未知错误'}\n\n请检查网络连接后重试，或稍后再试。",
+                    kind="warning",
+                )
+            return
+        if status == "up_to_date":
+            if manual:
+                alert(
+                    self,
+                    "检查更新",
+                    f"当前已是最新版本 v{result.get('current_version') or paths.APP_VERSION}。",
+                    kind="success",
+                )
+            return
+        if status == "update_available":
+            if not manual and latest and ignored == latest:
+                # User asked not to be reminded about this version.
+                return
+            dialog = UpdateDialog(self, result, ignored=bool(latest and ignored == latest))
+            action = "later"
+            try:
+                dialog.exec()
+                action = getattr(dialog, "action", "later")
+            finally:
+                try:
+                    dialog.deleteLater()
+                except Exception:
+                    pass
+            if action == "ignore" and latest:
+                self.ignore_update_version(latest)
+            elif action == "download":
+                self.open_update_url(str(result.get("asset_url") or result.get("release_url") or ""))
+            elif action == "release":
+                self.open_update_url(str(result.get("release_url") or ""))
+            return
+        if manual:
+            alert(self, "检查更新", "没有获得有效的更新检查结果，请稍后再试。", kind="warning")
+
+    def open_update_url(self, url: str) -> bool:
+        target = str(url or "").strip()
+        if not re.match(r"^https?://", target, re.I):
+            self.show_toast("更新链接无效", "warning")
+            return False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl(target)))
+        except Exception:
+            opened = False
+        if not opened:
+            try:
+                QApplication.clipboard().setText(target)
+            except Exception:
+                pass
+            self.show_toast("无法打开浏览器，已复制更新链接到剪贴板", "warning")
+        return opened
+
+    def ignore_update_version(self, version: str = "") -> None:
+        try:
+            normalized = updater.normalize_version(version)
+            updater.set_ignored_version(normalized)
+        except Exception as exc:
+            self.show_toast(f"保存忽略版本失败：{exc}", "error")
+            return
+        try:
+            refresh = getattr(self.settings_page, "refresh_update_status", None)
+            if callable(refresh):
+                refresh()
+        except Exception:
+            pass
+        self.show_toast("已忽略该版本的更新提示" if normalized else "已恢复该版本的更新提示", "info")
 
     # ------------------------------------------------------------------ UI shell
     def _build_ui(self) -> None:

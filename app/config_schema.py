@@ -131,6 +131,10 @@ DEFAULTS: dict[str, Any] = {
     "ENABLE_SCHEDULED_RESTART": True,
     "RESTART_INTERVAL_HOURS": 2.0,
     "RESTART_INACTIVITY_MINUTES": 15,
+    # 自动检测更新（4.7.0）：只提示新版本，不静默下载/安装
+    "ENABLE_AUTO_UPDATE": True,
+    "UPDATE_CHECK_ON_STARTUP": True,
+    "UPDATE_CHECK_INTERVAL_HOURS": 24,
     "REMOVE_PARENTHESES": False,
     "ENABLE_ASSISTANT_MODEL": False,
     "ASSISTANT_BASE_URL": OFFICIAL_BASE_URL,
@@ -372,6 +376,16 @@ GROUPS: tuple[FieldGroup, ...] = (
             Field("ENABLE_SCHEDULED_RESTART", "启用定时重启", "bool", True, group="system"),
             Field("RESTART_INTERVAL_HOURS", "运行时长阈值（小时）", "float", 2.0, group="system", min=0.1, max=72, step=0.5),
             Field("RESTART_INACTIVITY_MINUTES", "不活跃阈值（分钟）", "int", 15, group="system", min=1, max=1440),
+        ),
+    ),
+    FieldGroup(
+        id="update",
+        title="自动检测更新",
+        description="从公开 GitHub 仓库 YYPDKS1/WeChatBot-Desktop 的 Releases 检查新版本；发现后只提示，下载与安装由你确认。需要联网访问 api.github.com。",
+        fields=(
+            Field("ENABLE_AUTO_UPDATE", "自动检测更新", "bool", True, group="update", hint="启动时及每隔设定时间检查 GitHub Releases；发现新版本时提示下载，不会静默安装"),
+            Field("UPDATE_CHECK_ON_STARTUP", "启动时检查更新", "bool", True, group="update", hint="打开应用后延迟几秒在后台检查；关闭后只在间隔到期或手动检查时检查"),
+            Field("UPDATE_CHECK_INTERVAL_HOURS", "自动检查间隔", "int", 24, group="update", min=1, max=168, unit="小时", hint="自动检查的最小间隔；手动「检查更新」不受此限制"),
         ),
     ),
     FieldGroup(

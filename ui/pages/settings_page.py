@@ -55,6 +55,12 @@ from PySide6.QtWidgets import (
 )
 
 from app import ai, config_store, data_ops, imagegen, paths, startup, store, workspaces
+
+try:  # 4.7.0 自动检测更新后端（Lead 并行实现；缺失时回退读取 update_state.json）
+    from app import updater as update_api
+except Exception:  # pragma: no cover - updater.py may not exist during parallel development
+    update_api = None  # type: ignore[assignment]
+
 from app.config_schema import (
     DEFAULTS,
     FIELDS,
@@ -101,13 +107,18 @@ LIFE_STATE_FILE = "life_state.json"
 GLOBAL_MEMORY_FILE = "global_memory.json"
 FRIEND_ACCEPT_STATE_FILE = "friend_accept_state.json"
 
+# 自动检测更新（4.7.0）：状态文件与 GitHub 仓库（只读展示；检查逻辑由 app/updater.py + MainWindow 实现）。
+UPDATE_STATE_FILE = "update_state.json"
+UPDATE_REPO = "YYPDKS1/WeChatBot-Desktop"
+UPDATE_RELEASES_URL = f"https://github.com/{UPDATE_REPO}/releases"
+
 # 子导航分类： (id, 标题, 图标, 说明)
 CATEGORIES: tuple[tuple[str, str, str, str], ...] = (
     ("models", "模型", "cpu", "DeepSeek 模型卡片与本地 ComfyUI 图像生成"),
     ("message", "消息与群聊", "messages-square", "群聊触发、表情包、主动消息、朋友圈、活人感/全局记忆、好友申请与链接读取"),
     ("memory", "记忆与提醒", "brain", "记忆整理、保留数量与定时提醒"),
-    ("system", "程序与数据", "hard-drive", "聊天指令与自动重启、数据备份恢复、启动与托盘"),
-    ("about", "关于", "info", "版本信息、开源许可与隐私说明"),
+    ("system", "程序与数据", "hard-drive", "聊天指令与自动重启、自动检测更新、数据备份恢复、启动与托盘"),
+    ("about", "关于", "info", "版本信息、自动检测更新、开源许可与隐私说明"),
 )
 
 # show_section() 的别名映射；未列出的值回退到「模型」。
@@ -146,6 +157,10 @@ SECTION_ALIASES: dict[str, str] = {
     "startup": "system",
     "tray": "system",
     "backup": "system",
+    "update": "system",
+    "updates": "system",
+    "updater": "system",
+    "auto_update": "system",
     "about": "about",
     "legal": "about",
 }
@@ -332,6 +347,15 @@ GROUP_CARD_PLANS: dict[str, dict[str, Any]] = {
             ("pair", "RESTART_INTERVAL_HOURS", "RESTART_INACTIVITY_MINUTES"),
         ),
     },
+    "update": {
+        "icon": "refresh-cw",
+        "rows": (
+            ("toggle", "ENABLE_AUTO_UPDATE"),
+            ("toggle", "UPDATE_CHECK_ON_STARTUP"),
+            ("full", "UPDATE_CHECK_INTERVAL_HOURS"),
+        ),
+        "info_note": "也可在「关于」页手动检查更新；发现新版本只提示，下载与安装由你确认，不会静默安装。检查需要联网访问 api.github.com（公开仓库 YYPDKS1/WeChatBot-Desktop）。",
+    },
 }
 
 # 模型卡片里不放进「API 区域」、关闭模型时仍可编辑的辅助开关。
@@ -444,12 +468,35 @@ def _parse_epoch(value: Any) -> float | None:
         return float(text)
     except Exception:
         pass
+    # ISO 8601（含 Z / 时区偏移），例如 2026-12-18T04:00:00Z
+    iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone()
+        return parsed.timestamp()
+    except Exception:
+        pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y/%m/%d %H:%M:%S"):
         try:
             return datetime.strptime(text, fmt).timestamp()
         except Exception:
             continue
     return None
+
+
+def _display_version(value: Any) -> str:
+    """把版本号显示成 ``v4.7.0``（已有 v 前缀则保留）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return text if text.lower().startswith("v") else f"v{text}"
+
+
+def _version_tuple(value: Any) -> tuple[int, ...]:
+    """``v4.7.0`` -> ``(4, 7, 0)``，用于缺少 updater.has_update 时的兜底比较。"""
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(part) for part in parts) if parts else (0,)
 
 
 def _format_moment_time(value: Any) -> str:
@@ -642,6 +689,7 @@ class SettingsPage(QWidget):
         self._refresh_backups()
         self._refresh_moments_status()
         self._refresh_life_status()
+        self.refresh_update_status()
         self._set_category("models", scroll_top=True)
 
     # ================================================================== layout shell
@@ -2161,6 +2209,9 @@ class SettingsPage(QWidget):
         # 自动通过好友申请：只读状态（friend_accept_state.json）
         elif group_id == "friendaccept":
             layout.addWidget(self._build_friendaccept_panel())
+        # 自动检测更新：只读状态（update_state.json；检查/下载按钮在「关于」页）
+        elif group_id == "update":
+            layout.addWidget(self._build_update_group_panel())
         return card
 
     def _navigate(self, page_id: str) -> None:
@@ -2722,6 +2773,9 @@ class SettingsPage(QWidget):
         # ---- 0. 聊天指令与自动重启（schema 的 system 分组）
         layout.addWidget(self._build_group_card("system", "system"))
 
+        # ---- 0b. 自动检测更新（4.7.0，schema 的 update 分组；检查/下载按钮在「关于」页）
+        layout.addWidget(self._build_group_card("update", "system"))
+
         # ---- 1. 本机数据
         card, body = self._new_card("hard-drive", "本机数据", "配置、提示词、记忆与聊天记录都保存在下面的数据目录中，不会上传到云端。")
         body.addLayout(self._kv_row("数据目录", self._data_dir_row_widget(), align_top=True))
@@ -3010,6 +3064,9 @@ class SettingsPage(QWidget):
         brand_layout.addLayout(pills)
         layout.addWidget(brand)
 
+        # ---- 自动检测更新（4.7.0：品牌卡之后、开源许可卡之前）
+        layout.addWidget(self._build_update_card())
+
         # ---- open source & legal
         card, body = self._new_card("book-open", "开源与许可", "本应用基于开源项目修改而来，遵循 GNU GPL-3.0 或更高版本许可证。")
         rows = (
@@ -3135,6 +3192,305 @@ class SettingsPage(QWidget):
         )
         footer.setContentsMargins(4, 4, 4, 0)
         layout.addWidget(footer)
+
+    # ================================================================== auto update (4.7.0)
+    def _build_update_card(self) -> QFrame:
+        """About 页「自动检测更新」卡片：状态行 + 检查/下载/发布页/忽略按钮。"""
+        card, body = self._new_card(
+            "refresh-cw",
+            "自动检测更新",
+            "从公开 GitHub 仓库 YYPDKS1/WeChatBot-Desktop 的 Releases 检查新版本；发现后只提示，下载与安装由你确认。需要联网访问 api.github.com。",
+        )
+        self.update_current_label = make_label(f"v{paths.APP_VERSION}", "cardSubtitle", selectable=True)
+        self.update_latest_label = make_label("—", "cardSubtitle", selectable=True)
+        self.update_checked_label = make_label("尚未检查", "cardSubtitle", selectable=True)
+        self.update_status_label = make_label("尚未检查", "fieldLabel", wrap=True, selectable=True)
+        body.addLayout(self._kv_row("当前版本", self.update_current_label))
+        body.addLayout(self._kv_row("最新版本", self.update_latest_label))
+        body.addLayout(self._kv_row("上次检查", self.update_checked_label))
+        body.addLayout(self._kv_row("状态", self.update_status_label, align_top=True))
+
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 2, 0, 0)
+        actions.setSpacing(8)
+        self.update_check_btn = AppButton(
+            "检查更新", "secondary", icon_name="refresh-cw", icon_tone="secondary", icon_size=14, height=34
+        )
+        self.update_check_btn.setToolTip("手动检查 GitHub Releases 上的新版本（不受自动检查间隔限制）")
+        self.update_check_btn.clicked.connect(self._on_update_check_clicked)
+        self.update_download_btn = AppButton(
+            "下载更新", "primary", icon_name="download", icon_tone="onAccent", icon_size=14, height=34
+        )
+        self.update_download_btn.setToolTip("在浏览器中打开安装包下载链接")
+        self.update_download_btn.clicked.connect(self._on_update_download_clicked)
+        self.update_release_btn = AppButton(
+            "查看发布页", "secondary", icon_name="external-link", icon_tone="secondary", icon_size=14, height=34
+        )
+        self.update_release_btn.setToolTip("在浏览器中打开发布说明页")
+        self.update_release_btn.clicked.connect(self._on_update_release_clicked)
+        self.update_ignore_btn = AppButton(
+            "忽略此版本", "ghost", icon_name="x", icon_tone="secondary", icon_size=14, height=34
+        )
+        self.update_ignore_btn.setToolTip("忽略当前新版本提示（仍可手动检查或下载）")
+        self.update_ignore_btn.clicked.connect(self._on_update_ignore_clicked)
+        for button in (self.update_check_btn, self.update_download_btn, self.update_release_btn, self.update_ignore_btn):
+            button.setVisible(False)
+            actions.addWidget(button)
+        self.update_check_btn.setVisible(True)
+        actions.addStretch(1)
+        body.addLayout(actions)
+        body.addWidget(
+            make_label(
+                "自动检查会在启动时（可关闭）及每隔设定间隔后台进行；发现新版本只提示，不会静默下载或安装。"
+                "手动「检查更新」不受间隔限制；检查过程只读取公开 Releases 信息，不会上传本机数据。",
+                "hint",
+                wrap=True,
+            )
+        )
+        return card
+
+    def _build_update_group_panel(self) -> QWidget:
+        """「程序与数据」页 update 分组卡片内的只读状态行（检查/下载按钮在「关于」页）。"""
+        frame = QFrame()
+        frame.setObjectName("sectionCard")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(12, 9, 12, 9)
+        layout.setSpacing(7)
+        layout.addWidget(IconLabel("refresh-cw", "secondary", 14), 0, Qt.AlignmentFlag.AlignTop)
+        self.system_update_status_label = make_label("当前版本 — · 状态：尚未检查", "hint", wrap=True, selectable=True)
+        layout.addWidget(self.system_update_status_label, 1)
+        return frame
+
+    # ---------------- update helpers
+    def _update_state_path(self) -> Path:
+        return paths.data_dir() / UPDATE_STATE_FILE
+
+    def _update_api(self):
+        """返回 app.updater（可用时）；缺失时返回 None，调用方回退读取 update_state.json。"""
+        global update_api
+        if update_api is not None:
+            return update_api
+        try:
+            from app import updater as module
+        except Exception:
+            return None
+        update_api = module
+        return module
+
+    def _update_state(self) -> dict[str, Any]:
+        """容错读取更新状态：优先 app.updater.load_update_state()，缺失/异常时直接读 update_state.json。"""
+        api = self._update_api()
+        if api is not None and hasattr(api, "load_update_state"):
+            try:
+                state = api.load_update_state()
+                if isinstance(state, dict):
+                    return state
+            except Exception:
+                pass
+        return _read_json_dict(self._update_state_path())
+
+    @staticmethod
+    def _update_current(state: dict[str, Any]) -> str:
+        return str(state.get("current_version") or paths.APP_VERSION or "").strip()
+
+    @staticmethod
+    def _update_latest(state: dict[str, Any]) -> str:
+        return str(state.get("latest_version") or "").strip()
+
+    @staticmethod
+    def _update_ignored_current(state: dict[str, Any]) -> bool:
+        latest = str(state.get("latest_version") or "").strip()
+        ignored = str(state.get("ignored_version") or "").strip()
+        return bool(latest and ignored and ignored.lstrip("vV").lower() == latest.lstrip("vV").lower())
+
+    @staticmethod
+    def _format_update_last_check(value: Any) -> str:
+        """上次检查时间：0/空/无法解析 → 尚未检查；epoch 或 ISO 时间格式化为本地时间。"""
+        ts = _parse_epoch(value)
+        if ts is None or ts <= 0:
+            return "尚未检查"
+        try:
+            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return "尚未检查"
+
+    def _update_has_update(self, state: dict[str, Any]) -> bool:
+        """是否有比当前运行版本新的版本。
+
+        优先 ``updater.has_update(state)``（4.7.0 起按运行的 APP_VERSION 比较，避免旧缓存误报）；
+        缺少 updater 时按同一口径用 APP_VERSION 做版本号兜底比较。
+        """
+        api = self._update_api()
+        if api is not None and hasattr(api, "has_update"):
+            try:
+                return bool(api.has_update(state))
+            except Exception:
+                pass
+        latest = self._update_latest(state)
+        if not latest:
+            return False
+        current = str(paths.APP_VERSION or self._update_current(state) or "")
+        try:
+            return _version_tuple(latest) > _version_tuple(current)
+        except Exception:
+            return latest.lstrip("vV").lower() != current.lstrip("vV").lower()
+
+    def _update_auto_enabled(self) -> bool:
+        try:
+            cfg = config_store.load_config()
+        except Exception:
+            cfg = {}
+        return bool(cfg.get("ENABLE_AUTO_UPDATE", True))
+
+    def _format_update_status(self, state: dict[str, Any]) -> str:
+        """状态文案：发现新版本（已忽略）/ 已是最新版本 / 检查失败：… / 尚未检查；自动检查关闭时附加提示。"""
+        last = str(state.get("last_status") or "").strip().lower()
+        latest = self._update_latest(state)
+        latest_disp = _display_version(latest)
+        ignored = self._update_ignored_current(state)
+        if last == "update_available" and latest:
+            text = f"发现新版本 {latest_disp}" + ("（已忽略）" if ignored else "")
+        elif last == "up_to_date":
+            text = "已是最新版本"
+        elif last == "error":
+            err = _truncate_text(str(state.get("error") or "").strip() or "未知错误", 140)
+            text = f"检查失败：{err}"
+        else:
+            text = "尚未检查"
+        if not self._update_auto_enabled():
+            text += "（自动检查已关闭）"
+        return text
+
+    def refresh_update_status(self) -> None:
+        """public：刷新「自动检测更新」状态（About 卡 + 程序与数据只读状态行）。
+
+        Lead 在检查完成 / 忽略版本后可调用；on_shown、保存/撤销/恢复默认、切到关于或程序与数据时也会自动刷新。
+        状态读取完全容错：updater 或 update_state.json 缺失/损坏时显示「尚未检查」。
+        """
+        if not hasattr(self, "update_status_label"):
+            return
+        state = self._update_state()
+        has_update = self._update_has_update(state)
+        latest = self._update_latest(state)
+        current = self._update_current(state) or str(paths.APP_VERSION or "")
+        last = str(state.get("last_status") or "").strip().lower()
+        ignored_current = self._update_ignored_current(state)
+        available = bool(has_update or (last == "update_available" and latest))
+        status_text = self._format_update_status(state)
+        last_check = self._format_update_last_check(state.get("last_check_at"))
+
+        self.update_current_label.setText(_display_version(current) or f"v{paths.APP_VERSION}")
+        self.update_latest_label.setText(_display_version(latest) or "—")
+        self.update_checked_label.setText(last_check)
+        self.update_status_label.setText(status_text)
+        target_name = "errorText" if last == "error" else "fieldLabel"
+        if self.update_status_label.objectName() != target_name:
+            self.update_status_label.setObjectName(target_name)
+            repolish(self.update_status_label)
+
+        asset_url = str(state.get("asset_url") or "").strip()
+        release_url = str(state.get("release_url") or "").strip()
+        asset_name = str(state.get("asset_name") or "").strip()
+        show_download = bool(available and asset_url)
+        show_release = bool(release_url)
+        show_ignore = bool(available or ignored_current)
+        self._set_update_button_visible(self.update_check_btn, True)
+        self._set_update_button_visible(self.update_download_btn, show_download)
+        self._set_update_button_visible(self.update_release_btn, show_release)
+        self._set_update_button_visible(self.update_ignore_btn, show_ignore)
+        if show_download:
+            self.update_download_btn.setToolTip(
+                "在浏览器中打开安装包下载链接" + (f"：{asset_name}" if asset_name else "")
+            )
+        if ignored_current:
+            self.update_ignore_btn.setText("取消忽略")
+            self.update_ignore_btn.set_theme_icon("rotate-ccw", "secondary", 14)
+            self.update_ignore_btn.setToolTip("取消忽略，恢复新版本提示")
+        else:
+            self.update_ignore_btn.setText("忽略此版本")
+            self.update_ignore_btn.set_theme_icon("x", "secondary", 14)
+            self.update_ignore_btn.setToolTip("忽略当前新版本提示（仍可手动检查或下载）")
+
+        if hasattr(self, "system_update_status_label"):
+            latest_part = _display_version(latest) or "—"
+            self.system_update_status_label.setText(
+                f"当前版本 {_display_version(current) or current} · 最新版本 {latest_part} · {status_text} · 上次检查：{last_check}"
+            )
+
+    @staticmethod
+    def _set_update_button_visible(button: AppButton, visible: bool) -> None:
+        try:
+            button.setVisible(bool(visible))
+        except Exception:
+            pass
+
+    # ---------------- update actions（实际检查/打开链接/忽略由 MainWindow 实现）
+    def _on_update_check_clicked(self, *_args: Any) -> None:
+        method = getattr(self.window_ref, "check_updates", None)
+        if callable(method):
+            try:
+                method(manual=True)
+            except TypeError:
+                try:
+                    method(True)
+                except Exception as exc:
+                    self._toast(f"检查更新失败：{exc}", "error")
+                    return
+            except Exception as exc:
+                self._toast(f"检查更新失败：{exc}", "error")
+                return
+            # 若 Lead 的检查是同步的（或测试 FakeWindow 立即写入 state），立即刷新；异步完成时 Lead 会再调用 refresh_update_status()
+            self.refresh_update_status()
+            return
+        self._toast("当前窗口暂不支持检查更新，请重启应用后重试", "warning")
+
+    def _on_update_download_clicked(self, *_args: Any) -> None:
+        state = self._update_state()
+        url = str(state.get("asset_url") or "").strip()
+        if not url:
+            self._toast("当前没有可用的安装包下载地址，请点击「查看发布页」", "info")
+            return
+        method = getattr(self.window_ref, "open_update_url", None)
+        if callable(method):
+            try:
+                method(url)
+            except Exception as exc:
+                self._toast(f"打开下载链接失败：{exc}", "error")
+            return
+        self._toast("当前窗口暂不支持打开更新链接，请重启应用后重试", "warning")
+
+    def _on_update_release_clicked(self, *_args: Any) -> None:
+        state = self._update_state()
+        url = str(state.get("release_url") or "").strip() or UPDATE_RELEASES_URL
+        method = getattr(self.window_ref, "open_update_url", None)
+        if callable(method):
+            try:
+                method(url)
+            except Exception as exc:
+                self._toast(f"打开发布页失败：{exc}", "error")
+            return
+        self._toast("当前窗口暂不支持打开更新链接，请重启应用后重试", "warning")
+
+    def _on_update_ignore_clicked(self, *_args: Any) -> None:
+        state = self._update_state()
+        latest = self._update_latest(state)
+        if self._update_ignored_current(state):
+            version = ""  # 空串 = 清除忽略
+        elif latest:
+            version = latest
+        else:
+            self._toast("当前没有可忽略的新版本", "info")
+            return
+        method = getattr(self.window_ref, "ignore_update_version", None)
+        if callable(method):
+            try:
+                method(version)
+            except Exception as exc:
+                self._toast(f"操作失败：{exc}", "error")
+                return
+            self.refresh_update_status()
+            return
+        self._toast("当前窗口暂不支持忽略版本，请重启应用后重试", "warning")
 
     # ================================================================== local links / data dir
     def _toast(self, message: str, kind: str = "success") -> None:
@@ -3275,6 +3631,7 @@ class SettingsPage(QWidget):
         self._sync_imagegen_enabled()
         self._refresh_moments_status()
         self._refresh_life_status()
+        self.refresh_update_status()
         # 长文本加载后把光标放回开头（例如 28 个联网关键词的 CSV），否则 QLineEdit 会显示末尾。
         for binding in self._bindings.values():
             focus = binding.focus
@@ -3318,6 +3675,7 @@ class SettingsPage(QWidget):
         self._refresh_system_info()
         self._refresh_moments_status()
         self._refresh_life_status()
+        self.refresh_update_status()
 
     # ================================================================== errors
     def _show_error(self, message: str) -> None:
@@ -4065,6 +4423,9 @@ class SettingsPage(QWidget):
         if category == "system":
             self._refresh_system_info()
             self._refresh_backups()
+            self.refresh_update_status()
+        if category == "about":
+            self.refresh_update_status()
         if category == "message":
             self._refresh_moments_status()
             self._refresh_life_status()
