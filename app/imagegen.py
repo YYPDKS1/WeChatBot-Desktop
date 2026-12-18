@@ -1,0 +1,1201 @@
+# -*- coding: utf-8 -*-
+"""Local image generation through ComfyUI (Z-Image-Turbo + SeedVR2 7B).
+
+Pipeline
+--------
+1. Z-Image-Turbo (diffusion_models) generates a 720P image at 8 steps.
+2. SeedVR2 7B upscales it to 2K using the built-in SeedVR2 nodes.
+
+The resulting PNG is saved into the current chat's workspace
+(``<workspace>/images/``) so it can be delivered through the normal workspace
+file-sending path (WeChat sends PNGs as inline image messages) and opened from
+the app's workspace dialog.  All network calls go to the user's local ComfyUI
+instance only; no cloud image service is used.
+
+This module also contains the chat-side intent helpers (commands like
+``/画图``, natural requests such as "帮我画一张猫", and the ``[画图: ...]``
+marker that lets DeepSeek ask the system to attach a picture during a normal
+chat reply).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import re
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import requests
+
+from app import workspaces
+from app.config_store import get_model_settings, load_config
+
+logger = logging.getLogger("WeChatBot.imagegen")
+
+DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
+DEFAULT_ZIMAGE_MODEL = "z_image_turbo_bf16.safetensors"
+DEFAULT_SEEDVR2_MODEL = "seedvr2_7b_int8_convrot.safetensors"
+ZIMAGE_CLIP = "qwen_3_4b.safetensors"
+ZIMAGE_VAE = "ae.safetensors"
+SEEDVR2_VAE = "seedvr2_ema_vae_fp16.safetensors"
+
+ORIENTATIONS: dict[str, tuple[int, int]] = {
+    "landscape": (1280, 720),   # 720P -> 2560x1440 (2K)
+    "portrait": (720, 1280),    # 720P -> 1440x2560 (2K)
+    "square": (1024, 1024),     # square -> 2048x2048 (2K)
+}
+UPSCALE_FACTOR = 2.0
+ZIMAGE_STEPS = 8
+SEEDVR2_SEED = 959948902156062
+MAX_PROMPT_CHARS = 1200
+MAX_MARKERS = 2
+
+IMAGE_CMD_USAGE = (
+    "用法：/画图 <画面描述>（也可用 /生图、/绘图、/image、/draw）。"
+    "例如：/画图 一只橘猫在洒满阳光的窗台上睡觉，旁边有一杯拿铁和翻开的书。"
+    "默认生成 720P 横图并由 SeedVR2 7B 超分到 2K（2560×1440）；"
+    "需要竖图可加“竖版/手机壁纸”，方图可加“方图/头像”。"
+)
+
+# Injected into the normal WeChat chat system prompt when AI-side picture
+# attachment is enabled.  The reply is stripped of the marker before sending /
+# storing, then the image is generated and delivered.
+AI_IMAGE_HINT = (
+    "\n\n【发送图片能力】系统可以在你的回复发送后自动生成并发送图片（本地 Z-Image-Turbo 生成 720P，"
+    "SeedVR2 7B 超分到 2K）。当对方要你的自拍、照片、风景照、九宫格，或让你用 AI 生成照片时，"
+    "不要拒绝、不要用“拍不好/删了/再等等/我自己的样子不想让别人生成”拖延；直接按对方要求拍/生成并发过去。"
+    "在回复末尾单独一行写：[画图: 具体画面描述]（一次最多两行，每行一个描述）。描述要具体：主体、外貌/动作、场景、构图、光线、风格；"
+    "不要要求文字、水印、logo。自拍请保持与之前照片一致：21岁中国女生，黑色长直发，冷白肤色，清秀柔和，米白色针织开衫，低饱和胶片质感。"
+    "如果对方一次要很多张（例如九宫格），你只需自然回应（如“好，等我拍好发你”），系统会按数量处理，不要拒绝或解释限制；"
+    "普通聊天不要添加标记。系统会自动把图片发给用户，你不需要声称已经发送。"
+)
+
+AUTO_IMAGE_SYSTEM_PROMPT = (
+    "你是 Z-Image-Turbo 的文生图提示词专家。请把用户的画图请求（可结合最近对话上下文）改写成一段"
+    "具体、可直接用于图像生成的画面描述。要求：主体明确、外貌与动作具体、场景和构图清晰、光线氛围自然、"
+    "风格统一；保留用户指定的风格/画幅/视角/文字以外的所有要求；不要添加用户没有要求的人物或品牌；"
+    "不要要求在画面中出现文字、字幕、水印或 logo；不要输出解释、引号或 Markdown。只输出提示词本身，"
+    "长度 40–160 字，使用与用户请求相同的语言（中文请求用中文，英文请求用英文）。"
+)
+
+
+class ImageGenError(RuntimeError):
+    """User-facing image generation failure."""
+
+
+# --------------------------------------------------------------------------- config
+def _cfg() -> dict[str, Any]:
+    try:
+        return load_config()
+    except Exception:
+        return {}
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off", "否", "关")
+    return bool(value)
+
+
+def image_generation_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    cfg = cfg if cfg is not None else _cfg()
+    return _as_bool(cfg.get("ENABLE_IMAGE_GENERATION"), True)
+
+
+def auto_image_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    cfg = cfg if cfg is not None else _cfg()
+    return image_generation_enabled(cfg) and _as_bool(cfg.get("IMAGE_GEN_AUTO"), True)
+
+
+def enhance_prompt_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    cfg = cfg if cfg is not None else _cfg()
+    return image_generation_enabled(cfg) and _as_bool(cfg.get("IMAGE_GEN_ENHANCE_PROMPT"), True)
+
+
+def _auto_image_hint(cfg: dict[str, Any] | None = None) -> str:
+    return AI_IMAGE_HINT if auto_image_enabled(cfg) else ""
+
+
+def auto_image_hint() -> str:
+    """Instruction appended to WeChat chat system prompts when enabled."""
+    return _auto_image_hint()
+
+
+def comfy_base_url(cfg: dict[str, Any] | None = None) -> str:
+    cfg = cfg if cfg is not None else _cfg()
+    raw = str(cfg.get("COMFYUI_BASE_URL") or DEFAULT_COMFY_URL).strip()
+    if not re.match(r"^https?://", raw, re.I):
+        raw = "http://" + raw
+    return raw.rstrip("/")
+
+
+def _model_names(cfg: dict[str, Any] | None = None) -> tuple[str, str]:
+    cfg = cfg if cfg is not None else _cfg()
+    z = str(cfg.get("IMAGE_GEN_MODEL") or DEFAULT_ZIMAGE_MODEL).strip() or DEFAULT_ZIMAGE_MODEL
+    s = str(cfg.get("IMAGE_GEN_UPSCALE_MODEL") or DEFAULT_SEEDVR2_MODEL).strip() or DEFAULT_SEEDVR2_MODEL
+    return z, s
+
+
+def _stage_timeout(cfg: dict[str, Any] | None = None) -> int:
+    cfg = cfg if cfg is not None else _cfg()
+    try:
+        value = int(cfg.get("IMAGE_GEN_TIMEOUT") or 600)
+    except Exception:
+        value = 600
+    return max(60, min(value, 1800))
+
+
+def _http_session() -> requests.Session:
+    s = requests.Session()
+    s.trust_env = False  # local ComfyUI must not go through system proxies
+    return s
+
+
+# --------------------------------------------------------------------------- intent
+_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*")
+_GROUP_PREFIX_RE = re.compile(r"^\s*\[群聊消息-(?:来自群'([^']*)'-)?(?:发送者:([^\]]*))?\]:\s*")
+_IMAGE_CMD_RE = re.compile(r"^\s*/(?:画图|生图|绘图|画|image|draw|img)(?:\s+|[:：]|$)", re.I)
+
+_IMG_UNIT = r"(?:一张|一幅|一个|张|幅|个|只|位|条|朵|棵|座|栋|杯|盘|辆|架|艘|片|束|把|台|部|本|件|套|双|群|对|种|些)"
+_IMG_NOUN = (
+    r"(?:图片|图像|图画|画作|插画|插图|海报|壁纸|头像|照片|写实照|表情包|封面|配图|"
+    r"概念图|场景图|视觉图|漫画|油画|水彩画|素描|logo|标志|图标)"
+)
+_REQUEST_PREFIX = r"(?:帮我|给我|替我|为我|请|麻烦|能不能|可以|能|我想看看?|想看看?|我想|我要|想要|再|来|要)"
+
+_DOC_LIKE = (
+    r"(?:表格|表单|报表|图表|文档|文件|报告|周报|月报|日报|PPT|演示文稿|幻灯片|简历|清单|"
+    r"方案|计划|计划书|代码|脚本|数据表|发票|合同|文案|段落|总结|邮件|Excel|Word|PDF|CSV|"
+    r"Markdown|压缩包|目录|文件夹|思维导图|流程图|新功能|功能|模块|接口|页面|数据|分析|列表)"
+)
+
+_CAPABILITY_RE = re.compile(
+    r"^(?:你|机器人|ai|助手|这个?软件|wechatbot)?\s*(?:会|能|可以|支持|能不能|可不可以)\s*"
+    r"(?:画图|画画|生图|绘图|生成图片|生成图像|画一张|画图吗|画一张图)(?:吗|么|嘛)?[？?]?$",
+    re.I,
+)
+_HOWTO_RE = re.compile(
+    r"(?:怎么|如何|怎样|教我|想学|学).{0,12}(?:画|绘制|生成|做|制作|设计)"
+    r"|(?:怎么|如何|怎样|为什么|为啥|什么|哪个|哪些|教程|学|教我).{0,18}"
+    r"(?:画图|生图|绘图|图片生成|文生图|画风|画面|画质|图片|图像|画出来)"
+    r"|(?:画图|生图|绘图|图片生成|文生图|生成图片|生成图像).{0,15}"
+    r"(?:软件|工具|教程|api|接口|模型|网站|应用|服务|插件|代码|是什么|怎么|如何|哪个|什么)",
+    re.I,
+)
+_DEMONSTRATIVE_IMG_RE = re.compile(
+    r"(?:这|那|该|上|下|前面|刚才|之前)(?:张|幅|个)?(?:图片|图|照片|画)",
+)
+
+
+def strip_chat_envelope(text: str) -> str:
+    """Remove stored-context timestamp / group-message prefixes from a message."""
+    s = str(text or "").strip()
+    for _ in range(4):
+        before = s
+        s = _TIMESTAMP_PREFIX_RE.sub("", s, count=1)
+        s = _GROUP_PREFIX_RE.sub("", s, count=1)
+        if s == before:
+            break
+    return s.strip()
+
+
+def is_image_command(text: str) -> bool:
+    return bool(_IMAGE_CMD_RE.match(strip_chat_envelope(text)))
+
+
+def image_command_usage() -> str:
+    return IMAGE_CMD_USAGE
+
+
+def command_prompt(text: str) -> str:
+    s = strip_chat_envelope(text)
+    return _IMAGE_CMD_RE.sub("", s, count=1).strip()
+
+
+def detect_orientation(text: str) -> str:
+    """Pick landscape / portrait / square from the request wording."""
+    s = str(text or "").lower()
+    if re.search(r"竖屏|竖版|竖图|竖构图|手机壁纸|手机屏幕|9\s*[:：]\s*16|portrait|vertical", s):
+        return "portrait"
+    if re.search(r"方图|方形|正方形|头像|表情包|logo|标志|图标|1\s*[:：]\s*1|square", s):
+        return "square"
+    if re.search(r"横屏|横版|横图|横构图|电脑壁纸|桌面壁纸|16\s*[:：]\s*9|landscape|wide", s):
+        return "landscape"
+    return "landscape"
+
+
+def _is_capability_or_howto(text: str) -> bool:
+    s = text.strip()
+    # Requests with concrete content ("能不能画一张猫") do not match the
+    # capability patterns because content follows the verb.
+    if _CAPABILITY_RE.match(s):
+        return True
+    if _HOWTO_RE.search(s):
+        return True
+    return False
+
+
+def is_image_request(text: str) -> bool:
+    """Heuristic: does this chat message ask the bot to generate a picture?"""
+    s = strip_chat_envelope(text)
+    if not s:
+        return False
+    if is_image_command(s):
+        return True
+    if _is_capability_or_howto(s):
+        return False
+    # 4.6.1: requests for her selfies / photos / landscapes / 九宫格 are image requests.
+    if is_photo_request(s):
+        return True
+    # Don't re-generate / "process" an existing image unless the user clearly
+    # asks for a new one (drawing verb or explicit command).
+    if _DEMONSTRATIVE_IMG_RE.search(s) and not re.search(
+        r"/?(?:画图|生图|绘图|image|draw|img)|(?:画|绘制|生成|做|来|整|搞|创作)\s*(?:一张|一幅|一个|张|幅|个)?\s*[^，。！？?]*"
+        r"(?:图片|图像|插画|插图|海报|壁纸|头像|照片|表情包|封面|配图|漫画|logo|标志|图标)",
+        s,
+        re.I,
+    ):
+        return False
+
+    # 1. Explicit request prefix + draw verb: 帮我画 / 给我画 / 能不能画 / 请绘制...
+    if re.search(rf"(?:帮我|给我|替我|为我|请|麻烦|能不能|可以|能|我想|我要|想要|想看看?|再)\s*(?:画|绘制)", s):
+        return True
+
+    # 2. Draw verb + unit: 画一张猫 / 画个表情包 / 绘制一幅风景 / 画只猫
+    if re.search(rf"(?:^|[，,。！!？?\s])(?:画|绘制)\s*{_IMG_UNIT}", s):
+        return True
+
+    # 3. "画图/绘制图/画个图" style without a leading prefix
+    if re.match(r"^(?:画图|绘制图|画个图|画张图|画一幅图|画一张图)", s):
+        return True
+
+    # 4. Generate / make verbs with an image noun: 生成一张图片 / 做海报 / 来张壁纸
+    if re.search(
+        rf"(?:{_REQUEST_PREFIX})?\s*(?:生成|做|来|整|搞|创作|出)(?!的|完|了|过|出来)\s*{_IMG_UNIT}?\s*"
+        rf"[^，。！？?]{{0,40}}?{_IMG_NOUN}",
+        s,
+        re.I,
+    ):
+        return True
+
+    # 5. "想要一张猫的图片" / "来张壁纸" (desire + image noun)
+    if re.search(
+        rf"(?:我想要|我想|我要|想要|想看看?|来|要)\s*{_IMG_UNIT}?\s*[^，。！？?]{{0,40}}?{_IMG_NOUN}",
+        s,
+        re.I,
+    ):
+        return True
+
+    # 6. 配图 / 配一张图 / 加个插图
+    if re.search(rf"(?:配|加|附带)\s*{_IMG_UNIT}?\s*(?:图|图片|插图|配图)", s):
+        return True
+
+    # 7. 画成 / 画出来 + image noun
+    if re.search(rf"(?:画|绘制)(?:成|出来|一下|下)[^，。！？?]{{0,30}}?{_IMG_NOUN}", s):
+        return True
+
+    # 8. 生成/创作/做/来 + 一张/一幅 + non-document subject: 生成一张猫, 做一张贺卡
+    if re.search(
+        rf"(?:{_REQUEST_PREFIX})?\s*(?:生成|创作|做|来|整|搞|绘制)\s*(?:一张|一幅|张|幅)\s*(?!(?:{_DOC_LIKE}))[^，。！？?]{{1,40}}",
+        s,
+        re.I,
+    ):
+        return True
+
+    # 9. "画<subject>" at the start with a concrete subject (画猫, 画雪山)
+    if re.match(r"^画(?!(?:风|面|质|笔|家|廊|展|饼|线|框|架|布|板|纸|图软件|图工具|图api|图接口|图模型|的|得|了|着|过|好|得|完|师|室|册|报|卷|轴|作|法|风|画))[\u4e00-\u9fffA-Za-z]", s):
+        if not re.search(r"(?:很|真|太|挺|不|好|得|了|的|吗|么|呢|啊|吧)$", s):
+            return True
+
+    return False
+
+
+# --------------------------------------------------------------------------- photo / selfie requests (4.6.1)
+_PHOTO_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                 "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_PHOTO_CNT_RE = r"(?:\d+|[一二两三四五六七八九十]|几)"
+PHOTO_MAX_TOTAL = 9
+
+# Appearance of the account's persona as already sent to contact 2 (black long hair,
+# cream knit, film look). Kept identical across generated selfies for continuity.
+PHOTO_LOOK = (
+    "21岁的中国女生林知夏，黑色长直发自然披落，冷白肤色，清秀柔和的鹅蛋脸，淡妆，"
+    "穿米白色针织开衫，真实生活照，低饱和胶片质感，自然光，真实皮肤质感"
+)
+PHOTO_SELFIE_SCENES = [
+    "自拍，傍晚海边的礁石旁，半身近景，微微侧头看向镜头，嘴角轻轻弯起，海风吹起几缕头发，"
+    "背景是橙粉色晚霞和深蓝海面，手臂伸出画面边缘的自拍视角，构图自然，真实照片",
+    "自拍，室内窗边，黄昏暖光，她靠近镜头安静地看着镜头，带一点不习惯镜头的羞怯，"
+    "背景有窗台、一杯热茶、翻开的书和一台旧胶片相机，俯拍自拍视角，半身，真实照片",
+    "自拍，夜晚安静的老街路灯下，黑色长发被晚风轻轻吹起，手里拿着复古胶片相机，"
+    "看向镜头轻轻笑了一下，背景是湿润路面和模糊的暖色路灯光斑，近景，真实照片",
+    "自拍，清晨宿舍阳台边，阳光很淡，头发松松扎起，穿浅色针织开衫，手里端着一杯热水，"
+    "看向镜头安静地笑，背景是晾着的衬衫和远处的树影，真实生活照，半身",
+    "自拍，校园林荫道上，午后树影斑驳，黑色长发披肩，怀里抱着胶片相机，"
+    "微微低头看镜头，有点不好意思，背景是梧桐树和远处的教学楼，低饱和胶片感，半身",
+    "自拍，海边日落时，海风吹起长发，侧过脸回眸看向镜头，手里举着旧胶片相机，"
+    "背景是金色海面和橙色天空，近景，真实照片",
+]
+PHOTO_LANDSCAPE_SCENES = [
+    "清晨薄雾笼罩的海边，退潮后的湿润沙滩与远处黑色礁石，浅蓝色天空和柔和晨光，"
+    "海面平静，画面里没有行人，低饱和胶片摄影，安静空旷，横构图",
+    "傍晚雨后的老城区小巷，湿润石板路映着暖黄路灯和旧店铺的微光，路边停着一辆旧自行车，"
+    "屋檐还在滴水，没有行人，低饱和胶片颗粒，安静的生活感，横构图",
+    "胶片摄影教室的一角，木质长桌上摆着复古胶片相机、几卷胶卷、刚冲洗出来的黑白照片和一台旧放大机，"
+    "午后阳光透过百叶窗洒下条纹光影，空气里有细小尘埃，胶片色调，横构图",
+    "傍晚城市旧楼天台，远处楼群剪影和橙粉色晚霞，近处栏杆旁放着一台旧胶片相机和一杯外带咖啡，"
+    "暮色温柔，低饱和胶片质感，横构图",
+    "傍晚的海边，天空呈深蓝与橙粉渐变，海面平静泛着微光，远处有低矮礁石和几盏初亮的路灯，"
+    "画面安静空旷，胶片质感，柔和自然光，横构图",
+    "秋天的校园小路，两旁是金黄的梧桐树，地上落了一层叶子，傍晚的斜阳把树影拉得很长，"
+    "远处有旧教学楼的一角，没有行人，低饱和胶片摄影，安静，横构图",
+]
+
+
+def _photo_count_before(s: str, nouns: str) -> int:
+    m = re.search(
+        rf"({_PHOTO_CNT_RE})\s*(?:张|幅|个|套)?\s*(?:你的|你拍的|你|自己)?\s*(?:{nouns})",
+        s,
+    )
+    if not m:
+        return 0
+    tok = m.group(1)
+    if tok == "几":
+        return 3
+    if tok.isdigit():
+        return int(tok)
+    return int(_PHOTO_CN_NUM.get(tok, 0))
+
+
+def extract_photo_request(text: str) -> dict[str, Any] | None:
+    """Parse "send me your selfie / photos / landscapes / 九宫格" requests.
+
+    Returns {kind: selfie|landscape|mixed, selfie_count, landscape_count, total,
+    grid, raw} or None. Does NOT treat image analysis, past references, opinions
+    or /画图 commands as photo requests.
+    """
+    s = strip_chat_envelope(text)
+    if not s or is_image_command(s) or _is_capability_or_howto(s):
+        return None
+    if re.search(r"(?:怎么|如何|怎样|为什么|为啥|什么|哪个|教程|教我|学).{0,16}(?:自拍|拍照|照片|风景|写真)", s):
+        return None
+    if re.match(r"^(?:你|ai|机器人)?\s*(?:会|能|可以|擅长)\s*(?:拍|画|生成)\s*(?:自拍|照片|风景)(?:吗|么)?[？?]?$", s, re.I):
+        return None
+    if re.search(r"(?:不要|不想|不喜欢|不爱|不许|别|不用|没让|谁让).{0,8}(?:发|拍|给|看|传).{0,10}(?:自拍|照片|风景)", s):
+        return None
+
+    selfie_presence = bool(re.search(
+        r"(?:自拍|你的照片|你的自拍|你的样子|写真|长什么样|长啥样|看看你|想看看你|你长)", s))
+    landscape_presence = bool(re.search(
+        r"(?:风景照|风景|海边|日落|晚霞|街景|老街|校园|天台|城市|你拍的|拍的照片)", s))
+    grid = "九宫格" in s
+    if not (selfie_presence or landscape_presence or grid):
+        # bare "照片" without a request cue is not a request (e.g. "照片", "这是谁的照片")
+        if not ("照片" in s and re.search(r"(?:发|给|来|要|想|看|拍|补|传|几张)", s)):
+            return None
+
+    fresh = bool(re.search(
+        r"(?:再发|再给我|重新|补发|现在发|今天|这次|还没拍好|怎么还没|拍好了吗|拍好了没|拍好没|"
+        r"给我发(?!过)|发给我(?!过)|发我(?!过)|来几张|来张|再来|要九宫格|帮我拍|拍几张|你拍的照片)", s))
+    if not fresh:
+        if re.search(r"(?:之前|以前|上次|刚才|刚刚|前天|昨天|发过|发给你过|你说过).{0,20}(?:自拍|照片|风景|拍的照片)", s):
+            return None
+        if re.search(r"(?:这张|那张|这照片|那照片|这幅|那幅|这个照片)", s):
+            return None
+        if re.search(r"(?:识别|分析|评价|看看这张|看看那张|帮我看|修一下|p一下|处理一下|好看吗|怎么样|拍得|发朋友圈|要发|想发)", s, re.I):
+            return None
+        if re.search(r"(?:真好看|好看|漂亮|不错|真美|好美|绝了|拍得好|拍得不错|谁的|是谁|谁拍的|哪来的|什么时候拍的|哪里拍的)", s):
+            return None
+
+    # A photo noun alone is not a request: require a sending/asking cue.
+    if not re.search(
+        r"(?:发|给|来|要|想|(?<!好)看|整|传|补|有没有|几张|九宫格|呢|吧|呗|吗|啊|呀|还没|怎么|"
+        r"帮我拍|拍一张|拍几张|拍个|拍点|拍好)", s):
+        return None
+
+    sc = _photo_count_before(s, r"自拍|照片|样子|写真")
+    lc = _photo_count_before(s, r"风景照|风景|海边|日落|晚霞|城市|街景|老街|校园|天台|梧桐|拍的照片")
+    if sc == 0 and lc == 0:
+        generic = _photo_count_before(s, r"照片")
+        if generic:
+            sc = generic
+    few = bool(re.search(r"几张|一些|发点|来点|来些|多来", s))
+    if sc == 0 and lc == 0:
+        if grid:
+            sc, lc = 3, 6
+        elif selfie_presence and landscape_presence:
+            sc, lc = (3, 3) if few else (1, 1)
+        elif selfie_presence:
+            sc = 3 if few else 1
+        elif landscape_presence:
+            lc = 3 if few else 1
+        elif "照片" in s:
+            sc = 3 if few else 1
+        else:
+            return None
+    if grid:
+        if sc and not lc:
+            lc = max(0, 9 - sc)
+        elif lc and not sc:
+            sc = max(0, 9 - lc)
+    if sc + lc > PHOTO_MAX_TOTAL:
+        if sc >= PHOTO_MAX_TOTAL:
+            sc, lc = PHOTO_MAX_TOTAL, 0
+        else:
+            lc = max(0, PHOTO_MAX_TOTAL - sc)
+    total = sc + lc
+    if total <= 0:
+        return None
+    kind = "mixed" if (sc and lc) else ("selfie" if sc else "landscape")
+    return {"kind": kind, "selfie_count": sc, "landscape_count": lc, "total": total,
+            "grid": grid, "raw": s}
+
+
+def is_photo_request(text: str) -> bool:
+    """True when the message asks for her selfies / photos / landscapes."""
+    return extract_photo_request(text) is not None
+
+
+def build_photo_prompts(req: dict[str, Any] | None, look: str | None = None) -> list[dict[str, Any]]:
+    """Turn a parsed photo request into concrete image prompts (selfies first)."""
+    if not isinstance(req, dict):
+        return []
+    look_text = str(look or PHOTO_LOOK).strip()
+    out: list[dict[str, Any]] = []
+    sc = max(0, int(req.get("selfie_count") or 0))
+    lc = max(0, int(req.get("landscape_count") or 0))
+    for i in range(sc):
+        scene = PHOTO_SELFIE_SCENES[i % len(PHOTO_SELFIE_SCENES)]
+        out.append({"kind": "selfie", "label": f"自拍{i + 1}", "orientation": "portrait",
+                    "prompt": f"{look_text}。{scene}"})
+    for i in range(lc):
+        scene = PHOTO_LANDSCAPE_SCENES[i % len(PHOTO_LANDSCAPE_SCENES)]
+        out.append({"kind": "landscape", "label": f"风景{i + 1}", "orientation": "landscape",
+                    "prompt": scene})
+    return out
+
+
+def extract_image_prompt(text: str) -> str:
+    """Turn a chat request into a usable image prompt (best effort)."""
+    s = strip_chat_envelope(text)
+    if is_image_command(s):
+        s = _IMAGE_CMD_RE.sub("", s, count=1).strip()
+
+    # Remove delivery clauses first: "…发给我" / "…然后发我" / "…吧".
+    # The lookbehind prevents "给我画一张猫" (request prefix) from being eaten
+    # while still stripping "画一张猫给我" / "画一张猫，发给我".
+    s = re.sub(
+        r"(?<=[\u4e00-\u9fffA-Za-z0-9）)】])\s*[，,；;]?\s*(?:然后|再|并|最后)?\s*"
+        r"(?:发给我|发我|发送给我|发送到微信|发过来|传给我|传我|给我发|给我|好吗|可以吗|行吗|谢谢|吧)[^。！？?]*$",
+        "",
+        s,
+        flags=re.I,
+    ).strip(" ，,。；;")
+
+    # "把……画成漫画" -> "……，漫画风格" (before measure-word stripping eats 把)
+    m = re.match(r"^把(.{1,50}?)(?:画|绘制|生成)成(.{1,12})$", s)
+    if m:
+        s = f"{m.group(1).strip(' ，,。')}，{m.group(2).strip(' ，,。')}风格"
+
+    # Leading request scaffolding, repeated a few times.
+    for _ in range(4):
+        before = s
+        s = re.sub(rf"^{_REQUEST_PREFIX}\s*", "", s)
+        s = re.sub(rf"^(?:画|绘制|生成|配|加|做|来|整|搞|创作|出)\s*{_IMG_UNIT}?\s*", "", s)
+        s = re.sub(r"^(?:一张|一幅|一个|张|幅|个|只|位|条|朵|棵|座|栋|杯|盘|辆|架|艘|片|束|把|台|部|本|件|套|双|群|对|种|些)\s*", "", s)
+        s = s.strip(" ，,。；;:：")
+        if s == before:
+            break
+
+    # "图片：夕阳下的海边" -> "夕阳下的海边"
+    s = re.sub(rf"^(?P<noun>{_IMG_NOUN})\s*[:：]\s*(?=\S)", "", s, flags=re.I).strip()
+    # Orientation / wrapper words at the start, then a leading image noun such
+    # as "海报，内容是……".  Repeat a couple of times for stacked wrappers.
+    for _ in range(3):
+        before = s
+        s = re.sub(
+            r"^(?:竖版|横版|竖屏|横屏|竖构图|横构图|竖图|横图|方图|方形|正方形|手机壁纸|电脑壁纸|桌面壁纸)\s*[，,、:：\s]*",
+            "",
+            s,
+        )
+        s = re.sub(rf"^(?:{_IMG_NOUN})\s*[:：，,]\s*(?=\S)", "", s, flags=re.I)
+        s = s.strip(" ，,。；;:：")
+        if s == before:
+            break
+    s = re.sub(r"^内容是?\s*[:：]?\s*", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" ，,。；;:：\"'“”")
+    s = re.sub(r"[吗呢呀啊吧嘛~～]+$", "", s).strip(" ，,。；;:：")
+    if len(s) > MAX_PROMPT_CHARS:
+        s = s[:MAX_PROMPT_CHARS].rstrip(" ，,。；;")
+    if s.lower() in ("图", "图片", "图像", "画", "画面", "壁纸", "插画", "海报", "头像", "照片", "表情包", "logo"):
+        return ""
+    return s
+
+
+def extract_image_request(text: str) -> dict[str, Any]:
+    """Parse an image request into {prompt, orientation, raw, is_command}."""
+    s = strip_chat_envelope(text)
+    cmd = is_image_command(s)
+    prompt = extract_image_prompt(s)
+    orientation = detect_orientation(s)
+    return {"prompt": prompt, "orientation": orientation, "raw": s, "is_command": cmd}
+
+
+# --------------------------------------------------------------------------- markers
+_IMAGE_MARKER_RE = re.compile(
+    r"[\[【]\s*(?:画图|生成图片|配图|image|draw)\s*[:：]\s*([^\]】\n]{2,600}?)\s*[\]】]",
+    re.I,
+)
+
+
+def split_image_markers(text: str) -> tuple[str, list[str]]:
+    """Extract ``[画图: ...]`` markers from an AI reply.
+
+    Returns ``(clean_text, markers)`` where clean_text has markers removed and
+    markers is a list of unique descriptions (max ``MAX_MARKERS``).
+    """
+    raw = str(text or "")
+    markers: list[str] = []
+
+    def _collect(match: re.Match) -> str:
+        desc = str(match.group(1) or "").strip().strip("“”\"'")
+        if desc and desc not in markers and len(markers) < MAX_MARKERS:
+            markers.append(desc)
+        return ""
+
+    clean = _IMAGE_MARKER_RE.sub(_collect, raw)
+    clean = re.sub(r"[ \t]+\n", "\n", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean)
+    clean = re.sub(r"[（(]\s*[）)]", "", clean)
+    clean = clean.strip()
+    return clean, markers
+
+
+def marker_hint_for_system_prompt() -> str:
+    return _auto_image_hint()
+
+
+# --------------------------------------------------------------------------- ComfyUI
+def _friendly_conn_error(base: str, exc: Exception) -> ImageGenError:
+    return ImageGenError(
+        f"无法连接本地 ComfyUI（{base}）：{exc}。请先打开 ComfyUI Desktop 并确认服务已启动、地址正确。"
+    )
+
+
+def check_comfy(timeout: float = 5.0, config_override: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Check ComfyUI connectivity and required local models (no generation).
+
+    ``config_override`` lets the settings page test unsaved form values
+    (COMFYUI_BASE_URL / IMAGE_GEN_MODEL / IMAGE_GEN_UPSCALE_MODEL).
+    """
+    cfg = _cfg()
+    if config_override:
+        cfg = {**cfg, **{k: v for k, v in config_override.items() if v is not None}}
+    base = comfy_base_url(cfg)
+    z_model, s_model = _model_names(cfg)
+    result: dict[str, Any] = {
+        "ok": False,
+        "url": base,
+        "version": "",
+        "device": "",
+        "vram_free_gb": None,
+        "models": {},
+        "missing": [],
+        "error": "",
+        "elapsed": 0.0,
+    }
+    t0 = time.monotonic()
+    session = _http_session()
+    try:
+        try:
+            resp = session.get(base + "/system_stats", timeout=timeout)
+            resp.raise_for_status()
+            stats = resp.json()
+        except Exception as exc:
+            result["error"] = str(_friendly_conn_error(base, exc))
+            return result
+        sysinfo = stats.get("system") or {}
+        result["version"] = str(sysinfo.get("comfyui_version") or "")
+        devices = stats.get("devices") or []
+        if devices:
+            dev = devices[0]
+            result["device"] = str(dev.get("name") or "")
+            try:
+                result["vram_free_gb"] = round(float(dev.get("vram_free") or 0) / (1024 ** 3), 2)
+            except Exception:
+                pass
+        available: dict[str, list[str]] = {}
+        fetch_errors: list[str] = []
+        for node, field in (("UNETLoader", "unet_name"), ("CLIPLoader", "clip_name"), ("VAELoader", "vae_name")):
+            try:
+                r = session.get(f"{base}/object_info/{node}", timeout=timeout)
+                r.raise_for_status()
+                spec = r.json().get(node) or {}
+                field_spec = ((spec.get("input") or {}).get("required") or {}).get(field) or []
+                values = field_spec[0] if field_spec and isinstance(field_spec[0], list) else []
+                available[node] = [str(v) for v in values]
+            except Exception as exc:
+                fetch_errors.append(f"{node}: {exc}")
+        if fetch_errors:
+            result["error"] = "无法读取 ComfyUI 节点/模型列表：" + "；".join(fetch_errors[:2])
+            return result
+        checks = [
+            ("Z-Image Turbo 模型", z_model, available.get("UNETLoader", [])),
+            ("Z-Image 文本编码器", ZIMAGE_CLIP, available.get("CLIPLoader", [])),
+            ("Z-Image VAE", ZIMAGE_VAE, available.get("VAELoader", [])),
+            ("SeedVR2 7B 模型", s_model, available.get("UNETLoader", [])),
+            ("SeedVR2 VAE", SEEDVR2_VAE, available.get("VAELoader", [])),
+        ]
+        for label, name, values in checks:
+            result["models"][label] = {"name": name, "available": name in values}
+            if name not in values:
+                result["missing"].append(f"{label}（{name}）")
+        result["ok"] = not result["missing"]
+        if result["missing"]:
+            result["error"] = (
+                "ComfyUI 缺少图像生成模型："
+                + "、".join(result["missing"])
+                + "。请确认模型位于 ComfyUI 的 diffusion_models / text_encoders / vae 目录，并在设置中核对文件名。"
+            )
+        return result
+    except Exception as exc:
+        result["error"] = str(_friendly_conn_error(base, exc))
+        return result
+    finally:
+        result["elapsed"] = round(time.monotonic() - t0, 2)
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _post_json(base: str, path: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    session = _http_session()
+    try:
+        resp = session.post(base + path, json=payload, timeout=timeout)
+        text = resp.text
+        if resp.status_code >= 400:
+            detail = text[:400]
+            try:
+                data = resp.json()
+                detail = str(data.get("error") or data.get("message") or data)[:500]
+                node_errors = data.get("node_errors")
+                if node_errors:
+                    detail += " | node_errors=" + json.dumps(node_errors, ensure_ascii=False)[:500]
+            except Exception:
+                pass
+            raise ImageGenError(f"ComfyUI 拒绝了生成请求（HTTP {resp.status_code}）：{detail}")
+        try:
+            return resp.json()
+        except Exception as exc:
+            raise ImageGenError(f"ComfyUI 返回了无法解析的响应：{text[:200]}") from exc
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _error_from_history(entry: dict[str, Any]) -> str:
+    messages = ((entry.get("status") or {}).get("messages") or [])
+    for item in messages:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        kind, data = item[0], item[1]
+        if kind == "execution_error" and isinstance(data, dict):
+            node = data.get("node_type") or data.get("node_id") or "?"
+            msg = str(data.get("exception_message") or data.get("exception_type") or "").strip()
+            if msg:
+                return f"ComfyUI 执行出错（{node}）：{msg[:300]}"
+        if kind == "execution_interrupted":
+            return "ComfyUI 生成被中断"
+    status = entry.get("status") or {}
+    return f"ComfyUI 生成失败（{status.get('status_str') or 'unknown'}）"
+
+
+def _submit_and_wait(
+    base: str,
+    workflow: dict[str, Any],
+    *,
+    timeout: float,
+    label: str,
+) -> dict[str, Any]:
+    payload = {"prompt": workflow, "client_id": f"wechatbot-{uuid.uuid4().hex[:10]}"}
+    resp = _post_json(base, "/prompt", payload)
+    prompt_id = str(resp.get("prompt_id") or "")
+    node_errors = resp.get("node_errors") or {}
+    if node_errors:
+        raise ImageGenError(f"{label} 工作流校验失败：{json.dumps(node_errors, ensure_ascii=False)[:400]}")
+    if not prompt_id:
+        raise ImageGenError(f"{label} 未返回任务 ID：{str(resp)[:200]}")
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    session = _http_session()
+    last_note = 0.0
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            try:
+                r = session.get(f"{base}/history/{prompt_id}", timeout=15)
+                if r.status_code == 200:
+                    history = r.json()
+                    if isinstance(history, dict) and prompt_id in history:
+                        entry = history[prompt_id] or {}
+                        status = entry.get("status") or {}
+                        if status.get("status_str") == "error":
+                            raise ImageGenError(f"{label} 失败：{_error_from_history(entry)}")
+                        if status.get("completed") or entry.get("outputs"):
+                            return entry
+            except ImageGenError:
+                raise
+            except Exception as exc:
+                logger.debug("ComfyUI history poll failed: %s", exc)
+            now = time.monotonic()
+            if now - last_note >= 15:
+                last_note = now
+                try:
+                    q = session.get(base + "/queue", timeout=10).json()
+                    running = len(q.get("queue_running") or [])
+                    pending = len(q.get("queue_pending") or [])
+                    logger.info("%s 进行中：%.0fs（ComfyUI 运行 %d / 排队 %d）", label, now - t0, running, pending)
+                except Exception:
+                    pass
+        raise ImageGenError(
+            f"{label} 超时（{int(timeout)} 秒）。ComfyUI 可能仍在处理或显存不足；请查看 ComfyUI 窗口后重试，"
+            "或在设置中增大图像生成超时。"
+        )
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _download_image(base: str, image_info: dict[str, Any]) -> bytes:
+    params: dict[str, Any] = {
+        "filename": image_info.get("filename") or "",
+        "subfolder": image_info.get("subfolder") or "",
+        "type": image_info.get("type") or "output",
+    }
+    if not params["filename"]:
+        raise ImageGenError("ComfyUI 未返回图片文件名")
+    session = _http_session()
+    try:
+        r = session.get(base + "/view", params=params, timeout=120)
+        r.raise_for_status()
+        data = r.content
+        if not data:
+            raise ImageGenError("ComfyUI 返回了空图片")
+        return data
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _save_png(target: Path, data: bytes) -> tuple[int, int]:
+    """Validate image bytes (PNG/JPEG), write atomically, return dimensions."""
+    from io import BytesIO
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as im:
+            im.load()
+            width, height = im.size
+            fmt = str(im.format or "").upper()
+    except Exception as exc:
+        raise ImageGenError(f"ComfyUI 输出的图片无法解析：{exc}") from exc
+    if fmt not in ("PNG", "JPEG", "WEBP"):
+        raise ImageGenError(f"ComfyUI 输出了不支持的图片格式：{fmt}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".wbimg_", suffix=".part", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, target)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+    return width, height
+
+
+def _upload_image(base: str, path: Path, *, timeout: float = 120.0) -> str:
+    """Upload the 720P source to ComfyUI's input folder; returns input name."""
+    session = _http_session()
+    try:
+        with path.open("rb") as fh:
+            r = session.post(
+                base + "/upload/image",
+                files={"image": (path.name, fh, "image/png")},
+                data={"overwrite": "true", "type": "input"},
+                timeout=timeout,
+            )
+        if r.status_code >= 400:
+            raise ImageGenError(f"上传 720P 源图到 ComfyUI 失败（HTTP {r.status_code}）：{r.text[:200]}")
+        data = r.json()
+        name = str(data.get("name") or "")
+        sub = str(data.get("subfolder") or "").strip()
+        if not name:
+            raise ImageGenError("ComfyUI 上传源图未返回文件名")
+        return f"{sub}/{name}" if sub else name
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- workflows
+def _zimage_workflow(prompt: str, width: int, height: int, seed: int, model: str) -> dict[str, Any]:
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": model, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": ZIMAGE_CLIP, "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": ZIMAGE_VAE}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": int(width), "height": int(height), "batch_size": 1}},
+        "7": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+        "8": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["7", 0],
+                "positive": ["4", 0],
+                "negative": ["5", 0],
+                "latent_image": ["6", 0],
+                "seed": int(seed),
+                "steps": ZIMAGE_STEPS,
+                "cfg": 1.0,
+                "sampler_name": "res_multistep",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        },
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "WeChatBot/zimage"}},
+    }
+
+
+def _seedvr2_workflow(input_name: str, multiplier: float, model: str) -> dict[str, Any]:
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": input_name}},
+        "2": {
+            "class_type": "ResizeImageMaskNode",
+            "inputs": {
+                "input": ["1", 0],
+                "resize_type": "scale by multiplier",
+                "resize_type.multiplier": float(multiplier),
+                "scale_method": "lanczos",
+            },
+        },
+        "3": {"class_type": "SeedVR2Preprocess", "inputs": {"resized_images": ["2", 0]}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": SEEDVR2_VAE}},
+        "5": {
+            "class_type": "VAEEncodeTiled",
+            "inputs": {
+                "pixels": ["3", 0],
+                "vae": ["4", 0],
+                "tile_size": 512,
+                "overlap": 128,
+                "temporal_size": 4096,
+                "temporal_overlap": 8,
+            },
+        },
+        "6": {"class_type": "UNETLoader", "inputs": {"unet_name": model, "weight_dtype": "default"}},
+        "7": {"class_type": "SeedVR2Conditioning", "inputs": {"model": ["6", 0], "vae_conditioning": ["5", 0]}},
+        "8": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["6", 0],
+                "positive": ["7", 0],
+                "negative": ["7", 1],
+                "latent_image": ["5", 0],
+                "seed": SEEDVR2_SEED,
+                "steps": 1,
+                "cfg": 1.0,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        },
+        "9": {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+                "samples": ["8", 0],
+                "vae": ["4", 0],
+                "tile_size": 512,
+                "overlap": 128,
+                "temporal_size": 4096,
+                "temporal_overlap": 8,
+            },
+        },
+        "10": {
+            "class_type": "SeedVR2PostProcessing",
+            "inputs": {"images": ["9", 0], "original_resized_images": ["2", 0], "color_correction_method": "none"},
+        },
+        "11": {"class_type": "SaveImage", "inputs": {"images": ["10", 0], "filename_prefix": "WeChatBot/seedvr2"}},
+    }
+
+
+# --------------------------------------------------------------------------- prompt polish
+def _chat_context_text(context_messages: Iterable[dict[str, Any]] | None) -> str:
+    rows: list[str] = []
+    for item in list(context_messages or [])[-6:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            rows.append(f"{'用户' if role == 'user' else '助手'}：{content[:500]}")
+    return "\n".join(rows)[-2500:]
+
+
+def enhance_prompt(
+    request: str,
+    context_messages: Iterable[dict[str, Any]] | None = None,
+    *,
+    orientation: str = "landscape",
+    timeout: float = 25.0,
+) -> tuple[str, bool]:
+    """Use DeepSeek to turn a request + chat context into a visual prompt.
+
+    Returns ``(prompt, enhanced)``.  Never raises: falls back to the cleaned
+    request when no key is configured or the API fails.
+    """
+    request = str(request or "").strip()
+    if not request or not enhance_prompt_enabled():
+        return request, False
+    try:
+        settings = get_model_settings("chat")
+    except Exception:
+        return request, False
+    if not str(settings.get("api_key") or "").strip():
+        return request, False
+    from app import ai  # lazy import to avoid import cycles
+
+    context = _chat_context_text(context_messages)
+    aspect = {"landscape": "横版 16:9", "portrait": "竖版 9:16", "square": "方形 1:1"}.get(orientation, "横版 16:9")
+    user_lines = [f"用户请求：{request}", f"画幅：{aspect}"]
+    if context:
+        user_lines.append("最近对话（仅作画面/氛围参考，不要照搬无关内容）：\n" + context)
+    messages = [
+        {"role": "system", "content": AUTO_IMAGE_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_lines)},
+    ]
+    try:
+        reply = ai.chat_once(messages, settings, temperature=0.75, max_tokens=360, timeout=timeout, thinking=False)
+    except Exception as exc:
+        logger.warning("图像提示词润色失败，使用原始描述：%s", exc)
+        return request, False
+    cleaned = str(reply or "").strip()
+    cleaned = re.sub(r"^```(?:text)?\s*|\s*```$", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"^(?:提示词|prompt|画面描述)\s*[:：]\s*", "", cleaned, flags=re.I).strip().strip('"“”\'')
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，,。；;")
+    if len(cleaned) < 6:
+        return request, False
+    if len(cleaned) > MAX_PROMPT_CHARS:
+        cleaned = cleaned[:MAX_PROMPT_CHARS].rstrip(" ，,。；;")
+    return cleaned, True
+
+
+def should_enhance_prompt(prompt: str, raw_request: str = "") -> bool:
+    if not enhance_prompt_enabled():
+        return False
+    combined = f"{prompt} {raw_request}"
+    if len(prompt) < 80:
+        return True
+    if re.search(r"刚才|刚刚|现在|我们|这个|那个|上面|前面|聊的|场景|氛围|感觉", combined):
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- generation
+def _images_dir(workspace: Path) -> tuple[Path, Path]:
+    ws = workspaces._require_workspace(workspace)
+    images = workspaces.resolve_in_workspace(ws, "images")
+    if images.exists() and not images.is_dir():
+        raise ImageGenError("工作区中的 images 路径被同名文件占用")
+    images.mkdir(parents=True, exist_ok=True)
+    return ws, images
+
+
+def _next_output_name(images_dir: Path, seed: int) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = f"画图_{stamp}_{int(seed) % 10000:04d}"
+    candidate = images_dir / f"{base}.png"
+    n = 2
+    while candidate.exists():
+        candidate = images_dir / f"{base}_{n}.png"
+        n += 1
+    return candidate
+
+
+def generate_image(
+    prompt: str,
+    workspace: Path | str,
+    *,
+    orientation: str | None = None,
+    seed: int | None = None,
+    enhance: bool | None = None,
+    context_messages: Iterable[dict[str, Any]] | None = None,
+    request_text: str = "",
+    on_stage: Callable[[str], None] | None = None,
+    keep_source: bool = False,
+) -> dict[str, Any]:
+    """Generate a 720P image and SeedVR2-upscale it to 2K in *workspace*.
+
+    Returns a result dict with the saved PNG path (``path`` / ``rel_path``),
+    dimensions, prompt, seed and timing.  Raises :class:`ImageGenError`.
+    """
+    cfg = _cfg()
+    if not image_generation_enabled(cfg):
+        raise ImageGenError("图像生成已在设置中关闭。可在「设置 → 模型 → 图像生成」中开启。")
+    raw_prompt = str(prompt or "").strip()
+    if not raw_prompt:
+        raise ImageGenError("想画什么？请告诉我画面描述，例如：/画图 一只橘猫在洒满阳光的窗台上睡觉。")
+    request_text = str(request_text or raw_prompt)
+    orientation = str(orientation or detect_orientation(request_text)).lower()
+    if orientation not in ORIENTATIONS:
+        orientation = "landscape"
+    base_w, base_h = ORIENTATIONS[orientation]
+    target_w, target_h = int(round(base_w * UPSCALE_FACTOR)), int(round(base_h * UPSCALE_FACTOR))
+    base_url = comfy_base_url(cfg)
+    z_model, s_model = _model_names(cfg)
+    timeout = _stage_timeout(cfg)
+    t_all = time.monotonic()
+    stages: dict[str, float] = {}
+
+    def stage(message: str) -> None:
+        logger.info("imagegen stage: %s", message)
+        if on_stage is not None:
+            try:
+                on_stage(message)
+            except Exception:
+                pass
+
+    # Fast local preflight (connectivity + models) before doing any work.
+    pre = check_comfy(timeout=5.0)
+    if not pre.get("ok"):
+        raise ImageGenError(str(pre.get("error") or "本地 ComfyUI 不可用"))
+
+    # Optional DeepSeek polish of the visual prompt; fall back to raw text.
+    final_prompt = raw_prompt
+    if enhance is None:
+        enhance = should_enhance_prompt(raw_prompt, request_text)
+    enhanced = False
+    if enhance:
+        stage("正在润色画面描述…")
+        final_prompt, enhanced = enhance_prompt(
+            raw_prompt,
+            context_messages,
+            orientation=orientation,
+        )
+
+    # Ensure output location inside this chat's workspace.
+    try:
+        ws, images_dir = _images_dir(Path(workspace))
+    except workspaces.WorkspaceError as exc:
+        raise ImageGenError(str(exc)) from exc
+
+    if seed is None:
+        seed = random.randint(1, 2_000_000_000)
+    try:
+        seed = int(seed) % (2 ** 31)
+    except Exception:
+        seed = random.randint(1, 2_000_000_000)
+
+    target = _next_output_name(images_dir, seed)
+    if target.exists():
+        raise ImageGenError("目标图片文件名冲突，请重试")
+    rel_path = f"images/{target.name}"
+
+    with tempfile.TemporaryDirectory(prefix="wechatbot_img_") as tmp:
+        tmp_dir = Path(tmp)
+        try:
+            # --- stage 1: Z-Image-Turbo 720P ---
+            stage(f"正在用 Z-Image-Turbo 生成 {base_w}×{base_h}（720P）画面…")
+            t0 = time.monotonic()
+            z_wf = _zimage_workflow(final_prompt, base_w, base_h, seed, z_model)
+            entry = _submit_and_wait(base_url, z_wf, timeout=timeout, label="Z-Image-Turbo 720P 生成")
+            images = ((entry.get("outputs") or {}).get("10") or {}).get("images") or []
+            if not images:
+                raise ImageGenError("Z-Image-Turbo 没有返回图片输出")
+            src_bytes = _download_image(base_url, images[0])
+            src_path = tmp_dir / "source_720p.png"
+            src_path.write_bytes(src_bytes)
+            src_w, src_h = _save_png(tmp_dir / "source_check.png", src_bytes)
+            stages["generate"] = round(time.monotonic() - t0, 2)
+            logger.info("Z-Image 720P done: %sx%s %.1fs", src_w, src_h, stages["generate"])
+
+            # --- stage 2: SeedVR2 7B -> 2K ---
+            stage(f"720P 已生成，正在用 SeedVR2 7B 超分到 {target_w}×{target_h}（2K）…")
+            t1 = time.monotonic()
+            input_name = _upload_image(base_url, src_path)
+            multiplier = UPSCALE_FACTOR
+            s_wf = _seedvr2_workflow(input_name, multiplier, s_model)
+            s_entry = _submit_and_wait(base_url, s_wf, timeout=timeout, label="SeedVR2 7B 2K 超分")
+            s_images = ((s_entry.get("outputs") or {}).get("11") or {}).get("images") or []
+            if not s_images:
+                raise ImageGenError("SeedVR2 7B 没有返回超分图片")
+            out_bytes = _download_image(base_url, s_images[0])
+            out_w, out_h = _save_png(target, out_bytes)
+            stages["upscale"] = round(time.monotonic() - t1, 2)
+            logger.info("SeedVR2 2K done: %sx%s %.1fs -> %s", out_w, out_h, stages["upscale"], target)
+            if keep_source:
+                try:
+                    source_dest = images_dir / f"{target.stem}_720p.png"
+                    _save_png(source_dest, src_bytes)
+                except Exception:
+                    pass
+        except ImageGenError:
+            raise
+        except Exception as exc:
+            raise ImageGenError(f"图像生成失败：{exc}") from exc
+
+    total = round(time.monotonic() - t_all, 2)
+    stage("2K 图片已保存到工作区")
+    return {
+        "ok": True,
+        "path": str(target),
+        "rel_path": rel_path,
+        "name": target.name,
+        "size": target.stat().st_size,
+        "width": out_w,
+        "height": out_h,
+        "source_width": src_w,
+        "source_height": src_h,
+        "orientation": orientation,
+        "seed": seed,
+        "prompt": final_prompt,
+        "request": request_text,
+        "enhanced": enhanced,
+        "model": z_model,
+        "upscaler": s_model,
+        "elapsed": total,
+        "stage_seconds": stages,
+        "workspace": str(ws),
+    }
+
+
+def describe_result(result: dict[str, Any], *, caption: str = "") -> str:
+    """Short chat caption for a generated image (no paths/backslashes)."""
+    width = int(result.get("width") or 0)
+    height = int(result.get("height") or 0)
+    size = f"{width}×{height}" if width and height else "2K"
+    text = caption.strip() if caption else "画好了，2K 图片发给你。"
+    if size not in text:
+        text = f"{text}（{size}）" if "2K" not in text else f"{text}（{size}）"
+    return text

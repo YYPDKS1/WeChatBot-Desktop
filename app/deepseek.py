@@ -1,0 +1,118 @@
+# -*- coding: utf-8 -*-
+"""DeepSeek official API helpers.
+
+DeepSeek's current official API (OpenAI-compatible) provides:
+
+* ``deepseek-flash`` — multimodal text + image model with thinking mode,
+  server-side web search and URL reading (recommended for every feature).
+* ``deepseek-v4-pro`` — text-only model.
+
+Server tools are declared as ``{"type": "deepseek_web_search"}`` and
+``{"type": "deepseek_read_url"}``; thinking is controlled by the top-level
+``thinking`` field (``{"type": "enabled"|"disabled"}``).  The OpenAI Python SDK
+needs these fields in ``extra_body``.
+"""
+from __future__ import annotations
+
+from typing import Any, Iterable
+from urllib.parse import urlparse
+
+OFFICIAL_BASE_URL = "https://api.deepseek.com"
+FLASH_MODEL = "deepseek-flash"
+PRO_MODEL = "deepseek-v4-pro"
+DEFAULT_MODEL = FLASH_MODEL
+DEFAULT_MODELS: tuple[str, ...] = (FLASH_MODEL, PRO_MODEL)
+VISION_MODEL = FLASH_MODEL
+TOOL_MODEL = FLASH_MODEL
+
+WEB_SEARCH_TOOL: dict[str, str] = {"type": "deepseek_web_search"}
+READ_URL_TOOL: dict[str, str] = {"type": "deepseek_read_url"}
+SERVER_TOOL_TYPES: tuple[str, ...] = ("deepseek_web_search", "deepseek_read_url")
+
+
+def is_deepseek_base(base_url: Any) -> bool:
+    """Return True when *base_url* points at DeepSeek's official API."""
+    text = str(base_url or "").strip()
+    if not text:
+        return False
+    try:
+        host = (urlparse(text if "://" in text else f"https://{text}").hostname or "").lower()
+    except Exception:
+        return "api.deepseek.com" in text.lower()
+    return host == "api.deepseek.com" or host.endswith(".deepseek.com")
+
+
+def resolve_key(primary: Any, fallback: Any) -> str:
+    """Use a card-specific key if present, otherwise share the chat DeepSeek key."""
+    value = str(primary or "").strip()
+    if value:
+        return value
+    return str(fallback or "").strip()
+
+
+def resolve_base(primary: Any, fallback: Any) -> str:
+    value = str(primary or "").strip()
+    if value:
+        return value
+    return str(fallback or "").strip() or OFFICIAL_BASE_URL
+
+
+def resolve_model(primary: Any, fallback: Any = DEFAULT_MODEL) -> str:
+    value = str(primary or "").strip()
+    if value:
+        return value
+    return str(fallback or "").strip() or DEFAULT_MODEL
+
+
+def uses_deepseek_features(base_url: Any, model: Any = None) -> bool:
+    """Whether DeepSeek-only request fields (thinking/tools) should be sent.
+
+    Official DeepSeek URLs always qualify.  A DeepSeek model id (e.g.
+    ``deepseek-flash``) served through a local mock or proxy also qualifies,
+    which keeps tests and self-hosted DeepSeek-compatible gateways working.
+    """
+    if is_deepseek_base(base_url):
+        return True
+    model_text = str(model or "").strip().lower()
+    return model_text.startswith("deepseek")
+
+
+def server_tools(*, web_search: bool = False, read_url: bool = False) -> list[dict[str, str]]:
+    """Build the server-tool declaration list for a web-enabled request."""
+    tools: list[dict[str, str]] = []
+    if web_search:
+        tools.append(dict(WEB_SEARCH_TOOL))
+    if read_url:
+        tools.append(dict(READ_URL_TOOL))
+    return tools
+
+
+def deepseek_extra(
+    base_url: Any,
+    *,
+    model: Any = None,
+    tools: Iterable[dict[str, Any]] | None = None,
+    thinking: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the ``extra_body`` payload for DeepSeek official endpoints.
+
+    For non-DeepSeek/custom providers only *extra* is returned unchanged so the
+    caller can keep using other OpenAI-compatible endpoints if they choose one.
+    """
+    body: dict[str, Any] = {}
+    if uses_deepseek_features(base_url, model):
+        body["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        tool_list = [dict(t) for t in (tools or []) if isinstance(t, dict)]
+        if tool_list:
+            body["tools"] = tool_list
+    if extra:
+        body.update(extra)
+    return body
+
+
+def has_server_tools(tools: Iterable[dict[str, Any]] | None) -> bool:
+    return any(
+        isinstance(t, dict) and str(t.get("type", "")) in SERVER_TOOL_TYPES
+        for t in (tools or [])
+    )
