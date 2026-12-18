@@ -17,6 +17,7 @@
 - **全部由 DeepSeek 官方 API 驱动**：对话、测试对话、表情/图片理解、联网搜索、网页阅读、情绪判断、提醒解析、记忆总结、提示词生成、角色论坛与 NPC 全部使用 DeepSeek 官方接口；只需填写一次 DeepSeek API Key（`deepseek-flash`，可选 `deepseek-v4-pro`）。图片理解使用 DeepSeek Flash 原生图像输入，联网搜索与网页阅读使用 `deepseek_web_search` / `deepseek_read_url` 服务端工具。
 - **支持最新版微信（4.2.x）**：4.5.0 起自动选择微信控制后端——旧版 4.1.2.x 继续用 `wxautox4_wechatbot`，**4.1.12+ / 最新 4.2.x 自动切换到 `wechatauto-replica`**（本地数据库轮询监听 + UIA/坐标-OCR 发送，无需降级微信）；已在微信 **4.2.1.56** 实测启动、监听、收发文本/图片、表情截图/识别、朋友圈发布、`/画图` 图片发送链路与安装版 Bot 启动。详见 [最新版微信兼容说明](docs/LATEST_WECHAT.md)。
 - **4.5.1 发送稳定性修复**：修复最新版微信下 UIA 回车异常导致文本消息“显示失败但实际已发出/重复发送”的问题——改为 UIA 打开/粘贴 + WinInput 回车 + 输入框清空/数据库回读确认；无法确认时禁止上层自动重试，避免重复消息。同时把 `uiautomation` 的原生 DLL 和其依赖的 `numpy` 打进安装包，修复冻结版 UIA 不可用、只能降级 OCR 导致发送很慢/失败的问题。
+- **4.8.0 全局大脑与对话行动**：Bot 现在有一份跨聊天的实时“共同经历”（最近对话、计划、未完成约定、正在进行的行动），会真正听懂“发朋友圈 / 发九宫格 / 快发一个 / 你去发朋友圈”：直接复用已有自拍/风景发九宫格朋友圈；长耗时拍照可被“不用发给我 / 别发了 / 你去发朋友圈”在数秒内叫停或改道；“发九宫格给我”仍按发照片处理。清理了“不愿用 AI 生成自拍”等过时记忆冲突，并加入更自然的行为准则与主动消息续聊。详见 [全局大脑](docs/GLOBAL_BRAIN.md)。
 - **4.7.0 自动检测更新**：启动时及后台定时检查 GitHub Releases；发现新版本时弹窗展示版本/更新说明，可打开下载页、查看发布页、忽略此版本（可在「关于」取消忽略）。只提示，不自动下载或静默安装。详见 [自动检测更新](docs/AUTO_UPDATE.md)。
 - **4.6.2 支持开发者 / 联系开发者**：关于页新增微信二维码卡片（自愿支持 / 添加开发者微信）；README 与使用说明同步；项目主页指向本项目 GitHub 仓库。
 - **4.6.1 修复“要照片不肯发”**：当对方说“你的自拍呢 / 发我几张自拍 / 发我几张风景照 / 我要九宫格，六张风景三张自拍”等，不再交给 AI 自由发挥（之前它会入戏说“拍不好、删了、再等等”或拒绝用 AI 生成），改为直接按数量用本地 ComfyUI 生成并逐张发送：自拍沿用之前照片的外观（黑色长直发、米白针织衫、胶片感）、风景用预设生活场景；单次最多 9 张，先回一句再一张张发，最后汇总。普通聊天仍可用最多 2 个 `[画图]` 标记。详见 [照片请求说明](docs/PHOTO_REQUESTS.md)。
@@ -38,7 +39,7 @@
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build.ps1
-# 构建产物：release\WeChatBot_Setup_4.7.0.exe
+# 构建产物：release\WeChatBot_Setup_4.8.0.exe
 ```
 
 安装包默认安装到 `%LOCALAPPDATA%\Programs\WeChatBot`（无需管理员权限）。首次启动会把构建时生成的数据快照复制到 `%LOCALAPPDATA%\WeChatBot`，之后升级不覆盖数据。
@@ -65,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 构建产物：
 
 - `dist\WeChatBot.exe`：单文件桌面应用（含全部依赖与数据快照）。
-- `release\WeChatBot_Setup_4.7.0.exe`：安装包（Inno Setup 7）。
+- `release\WeChatBot_Setup_4.8.0.exe`：安装包（Inno Setup 7）。
 
 开发模式下数据仍沿用项目目录（`config.py`、`prompts/`、`CoreMemory/` 等）；打包运行时数据位于 `%LOCALAPPDATA%\WeChatBot`。可用环境变量 `WECHATBOT_DATA_DIR` 指定其他数据目录，`WECHATBOT_PORTABLE=1` 或可执行文件旁放置 `portable.flag` 启用便携模式（数据放在可执行文件同级的 `data/`）。
 
@@ -87,6 +88,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/LATEST_WECHAT.md` | 最新版微信（4.2.x）兼容说明：后端自动选择、实测、数据/权限、排查 |
 | `docs/AUTO_MOMENTS.md` | 自动发朋友圈：字段、调度/去重、手动触发、隐私与限制 |
 | `docs/AUTO_UPDATE.md` | 自动检测更新：字段、检查流程、更新弹窗、忽略版本、发布页回退与限制 |
+| `docs/GLOBAL_BRAIN.md` | 4.8.0 全局大脑：跨聊天工作记忆、对话行动路由、九宫格朋友圈、取消/改口与隐私边界 |
 | `docs/LIFE_AND_MEMORY.md` | 活人感：生活模拟、跨聊天全局记忆的字段与数据文件 |
 | `docs/AUTO_FRIEND_ACCEPT.md` | 自动通过好友申请：字段、风险提示、实现与限制 |
 | `docs/PHOTO_REQUESTS.md` | 4.6.1 自拍/照片/风景照/九宫格请求：原因、识别规则、外观一致、实际发送与限制 |

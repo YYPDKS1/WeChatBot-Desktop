@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 
 # ***********************************************************************
 # Modified based on the KouriChat project
@@ -49,6 +49,7 @@ from app import moments as moments_api
 from app import life as life_api
 # 全局记忆（4.6.0，跨聊天共享）
 from app import global_memory as global_memory_api
+from app import global_brain as global_brain_api
 
 # DeepSeek 官方 API 辅助模块（app/deepseek.py）：模型/端点/Key 解析、服务端工具与 extra_body 构建
 from app.deepseek import (
@@ -551,6 +552,8 @@ MOMENTS_WORKSPACE_DIR = os.path.join(root_dir, 'moments_workspace')
 LIFE_STATE_FILE = os.path.join(root_dir, 'life_state.json')
 GLOBAL_MEMORY_FILE = os.path.join(root_dir, 'global_memory.json')
 GLOBAL_MEMORY_STATE_FILE = os.path.join(root_dir, 'global_memory_state.json')
+GLOBAL_BRAIN_FILE = os.path.join(root_dir, 'global_brain.json')
+GLOBAL_BRAIN_SUMMARY_MIN_INTERVAL = 75
 FRIEND_ACCEPT_STATE_FILE = os.path.join(root_dir, 'friend_accept_state.json')
 # 生活状态刷新 / 全局记忆提取节奏（4.6.0）
 LIFE_REFRESH_INTERVAL_SECONDS = 300
@@ -1551,7 +1554,7 @@ def check_user_timeouts():
                         
                         # 构造主动消息（模拟用户消息格式）
                         formatted_now = datetime.now().strftime("%Y-%m-%d %A %H:%M:%S")
-                        auto_content = _build_proactive_message(formatted_now, AUTO_MESSAGE)
+                        auto_content = _build_proactive_message(formatted_now, AUTO_MESSAGE, user_id=user)
                         logger.info(f"为用户 {user} 生成主动消息并加入队列: {auto_content}")
 
                         # 将主动消息加入队列（模拟用户消息）
@@ -2066,6 +2069,7 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
 
                 # 保存上下文到文件
                 save_chat_contexts() # 在助手回复添加后再次保存
+            _brain_note_assistant(user_id, reply)
 
         return reply
 
@@ -3688,6 +3692,12 @@ def handle_wxauto_message(msg, who, content_override=None):
         # --- 5. 将最终处理后的消息加入队列 ---
         # 只有在 processed_content 有效时才加入队列
         if processed_content:
+            # 4.8.0：立即写入全局大脑并检查是否叫停/调整正在进行的拍照/朋友圈行动
+            # （listener 线程执行，长耗时动作期间也能在数秒内收到取消指令）
+            try:
+                _brain_note_incoming(username, processed_content)
+            except Exception as _brain_err:
+                logger.debug(f"全局大脑入队记录失败（忽略）: {_brain_err}")
             # 获取当前时间戳，添加到消息内容前
             current_time_str = datetime.now().strftime("%Y-%m-%d %A %H:%M:%S")
             content_with_time = f"[{current_time_str}] {processed_content}" # 使用最终处理过的内容
@@ -4267,6 +4277,7 @@ def _store_context_round(user_id, user_content, assistant_content):
             if len(ctx) > context_limit:
                 chat_contexts[user_id] = ctx[-context_limit:]
             save_chat_contexts()
+        _brain_note_assistant(user_id, assistant_content)
         return True
     except Exception as e:
         logger.error(f"保存上下文失败 (用户 {user_id}): {e}", exc_info=True)
@@ -4493,7 +4504,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     """4.6.1: 处理“发我自拍/照片/风景照/九宫格”请求。
 
     与普通画图不同：这是明确的“要她的照片”，不再交给 AI 自由发挥（模型会入戏拒绝/拖延），
-    而是按数量生成：自拍用固定外貌（与之前发给对方的照片一致）+ 多种场景；风景用预设生活化场景；
+    而是按数量生成：自拍用固定外貌（与之前发给对方 的照片一致）+ 多种场景；风景用预设生活化场景；
     最多 9 张；先发一句自然回应，再逐张生成发送，最后统一说明并写入一轮上下文。
     """
     started = time.time() if started is None else started
@@ -4551,7 +4562,35 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     else:
         ack = "好，等我拍好发你。"
     logger.info(f"开始拍照 - 用户 '{user_id}': 自拍 {sc} 张、风景 {lc} 张（共 {total} 张）: {cleaned[:100]}")
+    try:
+        _photo_action = global_brain_api.begin_action(
+            "photos", user_id, detail=f"拍 {sc} 张自拍、{lc} 张风景发给对方", count=total,
+            privacy=_brain_privacy(user_id), path=GLOBAL_BRAIN_FILE,
+        )
+        _photo_action_id = str(_photo_action.get("id") or "")
+    except Exception as _act_err:
+        logger.debug(f"创建拍照行动记录失败（忽略）: {_act_err}")
+        _photo_action = None
+        _photo_action_id = ""
+
+    def _photo_cancelled():
+        if not _photo_action_id:
+            return False
+        try:
+            return bool(global_brain_api.action_cancel_requested(_photo_action_id, path=GLOBAL_BRAIN_FILE).get("cancel"))
+        except Exception:
+            return False
+
+    def _finish_photo_action(status, detail=""):
+        if not _photo_action_id:
+            return
+        try:
+            global_brain_api.finish_action(_photo_action_id, status=status, detail=detail, path=GLOBAL_BRAIN_FILE)
+        except Exception as _fin_err:
+            logger.debug(f"结束拍照行动记录失败（忽略）: {_fin_err}")
+
     ack_ok = _workspace_send_text(user_id, sender_name, username, cleaned, ack, True)
+    _brain_note_assistant(user_id, ack)
 
     collected = []
     failed = 0
@@ -4564,6 +4603,11 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
         if not prompt:
             failed += 1
             continue
+        if _photo_cancelled():
+            logger.info(f"拍照被用户叫停，已中止剩余 {total - index + 1} 张 - 用户 '{user_id}'")
+            _finish_photo_action("canceled", "用户叫停拍照")
+            return {'handled': True, 'reply_sent': bool(ack_ok), 'label': '拍照(已取消)', 'elapsed': time.time() - started,
+                    'sent': send_ok_count, 'cancelled': True}
         result = None
         gen_t0 = time.time()
         for attempt in range(2):
@@ -4573,24 +4617,28 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
                     prompt, ws, orientation=orientation, enhance=False,
                     context_messages=history, request_text=cleaned,
                     on_stage=lambda message, _i=index, _t=total: logger.info(f"拍照阶段 {_i}/{_t} - 用户 '{user_id}': {message}"),
+                    cancel_check=_photo_cancelled,
                 )
                 break
-            except imagegen.ImageGenError as e:
-                if attempt == 0:
-                    logger.warning(f"拍照失败 {index}/{total}（{label}）将重试一次: {e}")
-                    time.sleep(2.0)
-                    continue
-                failed += 1
-                logger.error(f"拍照失败 {index}/{total}（{label}）- 用户 '{user_id}': {e}")
             except Exception as e:
+                if _is_image_gen_cancelled(e) or _photo_cancelled():
+                    logger.info(f"拍照在生成中被用户叫停 {index}/{total}（{label}）- 用户 '{user_id}'")
+                    _finish_photo_action("canceled", "用户叫停拍照")
+                    return {'handled': True, 'reply_sent': bool(ack_ok), 'label': '拍照(已取消)',
+                            'elapsed': time.time() - started, 'sent': send_ok_count, 'cancelled': True}
                 if attempt == 0:
-                    logger.warning(f"拍照异常 {index}/{total}（{label}）将重试一次: {type(e).__name__}: {e}")
+                    logger.warning(f"拍照失败/异常 {index}/{total}（{label}）将重试一次: {type(e).__name__}: {e}")
                     time.sleep(2.0)
                     continue
                 failed += 1
-                logger.error(f"拍照异常 {index}/{total}（{label}）- 用户 '{user_id}': {e}", exc_info=True)
+                logger.error(f"拍照失败 {index}/{total}（{label}）- 用户 '{user_id}': {e}", exc_info=True)
         if not result:
             continue
+        if _photo_cancelled():
+            logger.info(f"拍照被用户叫停，未发送第 {index}/{total} 张 - 用户 '{user_id}'")
+            _finish_photo_action("canceled", "用户叫停拍照")
+            return {'handled': True, 'reply_sent': bool(ack_ok), 'label': '拍照(已取消)', 'elapsed': time.time() - started,
+                    'sent': send_ok_count, 'cancelled': True}
         gen_elapsed = time.time() - gen_t0
         if not isinstance(result, dict):
             result = {}
@@ -4623,6 +4671,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
                 note_lines.append(f"工作区图片：{rel}" + (f"（{w}×{h}）" if w and h else ""))
         assistant_content = caption + (("\n（" + "，".join(note_lines) + "）") if note_lines else "")
         _store_context_round(user_id, cleaned, assistant_content)
+        _finish_photo_action("done", f"已发送 {send_ok_count} 张照片")
         elapsed = time.time() - started
         _log_photo_summary(user_id, sc, lc, send_ok_count, failed, time.time() - t_all)
         logger.info(f"⏱ 拍照完成 - 用户 '{user_id}': 自拍 {sc} 张、风景 {lc} 张；成功 {send_ok_count}，失败 {failed}，总耗时 {elapsed:.2f}s")
@@ -4631,6 +4680,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     # 全部失败
     logger.error(f"拍照全部失败 - 用户 '{user_id}': 计划 {total} 张，失败 {failed}")
     _workspace_send_text(user_id, sender_name, username, cleaned, "这次照片没拍出来，可能是本地 ComfyUI 出了点问题。你等我一下，我回头再试试。", True)
+    _finish_photo_action("error", f"拍照失败（{failed} 张）")
     return {'handled': True, 'reply_sent': True, 'label': '拍照失败', 'elapsed': time.time() - started,
             'sent': 0, 'failed': failed}
 
@@ -4736,6 +4786,415 @@ def _handle_auto_image_markers(user_id, sender_name, username, original_message,
     return stats
 
 
+class _GlobalActionCancelled(RuntimeError):
+    """Internal: user canceled/redirected a long-running global action."""
+
+
+def _is_image_gen_cancelled(exc):
+    try:
+        cls = getattr(imagegen, 'ImageGenCancelled', None)
+        return bool(cls is not None and isinstance(exc, cls))
+    except Exception:
+        return False
+
+
+def _collect_workspace_photos(user_id):
+    """Scan this chat's workspace images by orientation (portrait=selfie, landscape)."""
+    try:
+        ws = workspace_api.ensure_wechat_workspace(user_id)
+    except Exception as e:
+        logger.debug(f"扫描工作区照片失败（忽略）: {e}")
+        return None, [], []
+    try:
+        from PIL import Image
+    except Exception:
+        Image = None
+    images_dir = Path(ws) / "images"
+    selfies, landscapes = [], []
+    if images_dir.is_dir():
+        files = sorted(images_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in files:
+            name = path.name.lower()
+            if "720p" in name:
+                continue
+            w = h = 0
+            try:
+                if Image is not None:
+                    with Image.open(path) as im:
+                        w, h = im.size
+            except Exception:
+                continue
+            if not w or not h:
+                continue
+            if h > w:
+                selfies.append(str(path))
+            elif w > h:
+                landscapes.append(str(path))
+    return ws, selfies, landscapes
+
+
+def _should_promote_moments_nine(brain, merged_message, global_facts_text=""):
+    """Default a Moments request to a 9-grid when the shared context expects one."""
+    clean = str(merged_message or "")
+    if re.search(r"(一张|单图|一张图|单张|文字|纯文字)", clean):
+        return False
+    if re.search(r"九宫格|九图|九张|9\s*[张图]", clean):
+        return True
+    hay_parts = []
+    try:
+        for m in (brain.get("recent_messages") or [])[-14:]:
+            hay_parts.append(str(m.get("text") or ""))
+        for key in ("topics", "plans", "promises", "open_loops", "current_focus", "user_state"):
+            value = brain.get(key)
+            if isinstance(value, list):
+                hay_parts.extend(str(x or "") for x in value)
+            elif value:
+                hay_parts.append(str(value))
+        for event in (brain.get("events") or [])[-12:]:
+            hay_parts.append(str(event.get("text") or ""))
+    except Exception:
+        pass
+    hay = "\n".join(hay_parts) + "\n" + str(global_facts_text or "")
+    return bool(re.search(r"九宫格|九图|九张|三张自拍|六张风景|6\s*张自拍|3\s*张风景|拍.{0,4}自拍.{0,6}发朋友圈", hay))
+
+
+def _generate_missing_photos(ws, prompts, *, user_id, cleaned, history, cancel_check, title="朋友圈补拍"):
+    """Generate missing photos for a Moments action; returns list of result dicts.
+
+    Raises _GlobalActionCancelled when the user called it off (including inside
+    the ComfyUI wait loop via imagegen's cancel_check).
+    """
+    results = []
+    total = len(prompts)
+    for index, item in enumerate(prompts, start=1):
+        if cancel_check():
+            raise _GlobalActionCancelled("用户叫停")
+        label = str(item.get("label") or f"照片{index}")
+        prompt = str(item.get("prompt") or "").strip()
+        orientation = str(item.get("orientation") or "landscape")
+        if not prompt:
+            continue
+        result = None
+        for attempt in range(2):
+            try:
+                logger.info(f"开始{title} {index}/{total}（{label}）- 用户 '{user_id}'")
+                try:
+                    result = imagegen.generate_image(
+                        prompt, ws, orientation=orientation, enhance=False,
+                        context_messages=history, request_text=cleaned,
+                        on_stage=lambda message, _i=index, _t=total, _title=title: logger.info(
+                            f"{_title}阶段 {_i}/{_t} - 用户 '{user_id}': {message}"
+                        ),
+                        cancel_check=cancel_check,
+                    )
+                except TypeError as type_err:
+                    if "cancel_check" not in str(type_err):
+                        raise
+                    result = imagegen.generate_image(
+                        prompt, ws, orientation=orientation, enhance=False,
+                        context_messages=history, request_text=cleaned,
+                    )
+                break
+            except Exception as exc:
+                if _is_image_gen_cancelled(exc) or cancel_check():
+                    raise _GlobalActionCancelled("用户叫停")
+                if attempt == 0:
+                    logger.warning(f"{title}失败 {index}/{total}（{label}）将重试一次: {type(exc).__name__}: {exc}")
+                    time.sleep(2.0)
+                    continue
+                logger.error(f"{title}失败 {index}/{total}（{label}）- 用户 '{user_id}': {exc}", exc_info=True)
+        if isinstance(result, dict) and str(result.get("path") or ""):
+            results.append(result)
+    return results
+
+
+def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_check):
+    """Pick/reuse workspace photos for a Moments post; generate only what is missing.
+
+    Returns (images, selfie_count, landscape_count, reused, generated).
+    """
+    ws, selfies, landscapes = _collect_workspace_photos(user_id)
+    if ws is None:
+        return [], 0, 0, 0, 0
+    history = _workspace_recent_messages(user_id, limit=8)
+    explicit_s = int(decision.get("selfie_count") or 0) if decision.get("counts_explicit") else 0
+    explicit_l = int(decision.get("landscape_count") or 0) if decision.get("counts_explicit") else 0
+    generated: list[dict] = []
+    if want_nine:
+        if explicit_s or explicit_l:
+            if explicit_s and explicit_l:
+                target_s, target_l = explicit_s, explicit_l
+            elif explicit_s:
+                target_s, target_l = explicit_s, max(0, 9 - explicit_s)
+            else:
+                target_s, target_l = max(0, 9 - explicit_l), explicit_l
+        elif len(selfies) >= 6:
+            target_s, target_l = 6, 3
+        elif len(landscapes) >= 6 and len(selfies) < 3:
+            target_s, target_l = 3, 6
+        else:
+            target_s, target_l = 3, 6
+        if target_s + target_l > 9:
+            # Trim the larger side first, preserving at least one of each.
+            overflow = target_s + target_l - 9
+            trim_l = min(overflow, max(0, target_l - 1))
+            target_l -= trim_l
+            overflow -= trim_l
+            target_s -= min(overflow, max(0, target_s - 1))
+        chosen_s = selfies[:target_s]
+        chosen_l = landscapes[:target_l]
+        need_s = max(0, target_s - len(chosen_s))
+        need_l = max(0, target_l - len(chosen_l))
+        if need_s or need_l:
+            try:
+                prompts = imagegen.build_photo_prompts({"selfie_count": need_s, "landscape_count": need_l})
+            except Exception as e:
+                logger.warning(f"构建朋友圈补拍提示词失败: {e}")
+                prompts = []
+            if prompts:
+                generated = _generate_missing_photos(
+                    ws, prompts, user_id=user_id, cleaned=cleaned, history=history,
+                    cancel_check=cancel_check, title="朋友圈补拍",
+                )
+            generated_s = [str(r.get("path")) for r in generated if r.get("orientation") == "portrait"]
+            generated_l = [str(r.get("path")) for r in generated if r.get("orientation") != "portrait"]
+            chosen_s.extend(generated_s[:need_s])
+            chosen_l.extend(generated_l[:need_l])
+            if len(chosen_s) + len(chosen_l) < 9:
+                # If some generations failed, fill from any remaining existing photos.
+                remaining = selfies[len(chosen_s):] + landscapes[len(chosen_l):]
+                for path in remaining:
+                    if len(chosen_s) + len(chosen_l) >= target_s + target_l:
+                        break
+                    if path in selfies and path not in chosen_s:
+                        chosen_s.append(path)
+                    elif path in landscapes and path not in chosen_l:
+                        chosen_l.append(path)
+        images = (chosen_s[:target_s] + chosen_l[:target_l])[:9]
+        return images, len(chosen_s[:target_s]), len(chosen_l[:target_l]), len(images) - len(generated), len(generated)
+    # Single-image Moment: reuse the latest landscape/selfie, or generate one.
+    chosen = []
+    if landscapes:
+        chosen = [landscapes[0]]
+    elif selfies:
+        chosen = [selfies[0]]
+    if not chosen:
+        if cancel_check():
+            raise _GlobalActionCancelled("用户叫停")
+        try:
+            prompt = "为这条朋友圈配一张自然生活化照片，不要文字/拼图"
+            result = imagegen.generate_image(
+                prompt, ws, orientation="landscape", enhance=False,
+                context_messages=history, request_text=cleaned, cancel_check=cancel_check,
+            )
+            if isinstance(result, dict) and result.get("path"):
+                chosen = [str(result.get("path"))]
+                generated = [result]
+        except Exception as exc:
+            if _is_image_gen_cancelled(exc) or cancel_check():
+                raise _GlobalActionCancelled("用户叫停")
+            logger.warning(f"朋友圈单图生成失败（改发纯文字）: {exc}")
+    return chosen, 0, 0, len(chosen) - len(generated), len(generated)
+
+
+def _replace_photo_promise_facts(count_text):
+    """After a successful photo Moments, replace stale “答应发照片/九宫格” facts."""
+    try:
+        facts = global_memory_api.load_global_memory(GLOBAL_MEMORY_FILE).get("facts") or []
+        old = []
+        for fact in facts:
+            text_value = str(fact.get("text") or "")
+            if not text_value:
+                continue
+            if re.search(r"(答应|承诺|欠|约好|准备).{0,30}(九宫格|自拍|风景|照片)", text_value) or (
+                "九宫格" in text_value and ("朋友圈" in text_value or "发" in text_value)
+            ):
+                old.append(text_value)
+        if old:
+            global_memory_api.add_facts(
+                [{"text": f"已经按约定给用户发了{count_text}的九宫格朋友圈", "importance": 6, "replaces": old[:10]}],
+                source="chat-action", path=GLOBAL_MEMORY_FILE,
+            )
+            logger.info(f"已更新全局记忆：用新事实替换 {len(old)} 条过时的拍照/朋友圈约定。")
+    except Exception as e:
+        logger.debug(f"更新拍照/朋友圈约定事实失败（忽略）: {e}")
+
+
+def _handle_global_brain_action(user_id, sender_name, username, merged_message):
+    """Route conversational action requests.  Returns None to continue normal (photo) flow."""
+    try:
+        brain = global_brain_api.load_brain(GLOBAL_BRAIN_FILE)
+    except Exception:
+        brain = {}
+    try:
+        decision = global_brain_api.classify_action(str(merged_message or ""), chat=str(user_id), brain=brain)
+    except Exception as e:
+        logger.debug(f"全局行动意图识别失败（忽略，走普通回复）: {e}")
+        return None
+    action = str((decision or {}).get("action") or "none")
+    if action == "moments":
+        logger.info(
+            f"全局行动：识别为发朋友圈（count={decision.get('count')}，自拍={decision.get('selfie_count')}，"
+            f"风景={decision.get('landscape_count')}，原因={decision.get('reason')}）- 用户 '{user_id}'"
+        )
+        return _handle_moments_chat_action(user_id, sender_name, username, merged_message, decision)
+    if action == "photos":
+        logger.debug(f"全局行动：识别为发照片/自拍，继续原有拍照发送流程 - 用户 '{user_id}'")
+    return None
+
+
+def _handle_moments_chat_action(user_id, sender_name, username, merged_message, decision):
+    """Publish a Moment directly from the conversation (“发朋友圈/发九宫格/快发一个”)."""
+    started = time.time()
+    try:
+        cleaned = imagegen.strip_chat_envelope(merged_message)
+    except Exception:
+        cleaned = str(merged_message or "").strip()
+    cfg = _moments_read_config()
+    now_dt = datetime.now()
+    want_nine = int(decision.get("count") or 1) >= 9
+
+    def _cancel_check():
+        return bool(global_brain_api.action_cancel_requested(_moments_action_id, path=GLOBAL_BRAIN_FILE).get("cancel")) if _moments_action_id else False
+
+    # More than 9 or "一张图" handled by classifier/counts.
+    if not want_nine:
+        try:
+            facts_text = global_memory_api.format_global_memory_for_prompt(GLOBAL_MEMORY_FILE, max_facts=20, max_chars=1200) or ""
+        except Exception:
+            facts_text = ""
+        brain = global_brain_api.load_brain(GLOBAL_BRAIN_FILE)
+        want_nine = _should_promote_moments_nine(brain, merged_message, facts_text)
+        if want_nine:
+            logger.info(f"全局行动：结合当前全局约定，将这条朋友圈升级为九宫格 - 用户 '{user_id}'")
+    privacy = moments_api.normalize_privacy(decision.get("privacy") or cfg.get("privacy") or "公开", default=cfg.get("privacy") or "公开")
+
+    detail = "发一条九宫格朋友圈" if want_nine else "发一条朋友圈"
+    try:
+        _moments_action = global_brain_api.begin_action(
+            "moments", user_id, detail=detail, count=9 if want_nine else 1,
+            privacy=_brain_privacy(user_id), path=GLOBAL_BRAIN_FILE,
+        )
+        _moments_action_id = str(_moments_action.get("id") or "")
+    except Exception as e:
+        logger.debug(f"创建朋友圈行动记录失败（忽略）: {e}")
+        _moments_action_id = ""
+
+    def _finish(status, info=""):
+        if not _moments_action_id:
+            return
+        try:
+            global_brain_api.finish_action(_moments_action_id, status=status, detail=info, path=GLOBAL_BRAIN_FILE)
+        except Exception as e:
+            logger.debug(f"结束朋友圈行动记录失败（忽略）: {e}")
+
+    ack = ("好，我去发一条九宫格朋友圈，用之前拍的照片凑九张，发完告诉你。"
+           if want_nine else "好，我去发一条朋友圈，发完告诉你。")
+    ack_ok = _workspace_send_text(user_id, sender_name, username, cleaned, ack, True)
+    _brain_note_assistant(user_id, ack)
+    if _cancel_check():
+        _finish("canceled", "用户叫停")
+        return {'handled': True, 'reply_sent': ack_ok, 'label': '朋友圈(已取消)', 'elapsed': time.time() - started}
+
+    # 1) Generate the text with global brain + request context.
+    try:
+        state = moments_api.load_state(MOMENTS_STATE_FILE, now=now_dt)
+        recent_texts = moments_api.recent_post_texts(state, limit=5)
+    except Exception:
+        state = None
+        recent_texts = []
+    try:
+        text = _moments_generate_text(
+            cfg.get("prompt") or moments_api.DEFAULT_MOMENTS_PROMPT,
+            recent_texts,
+            now_dt,
+            request_text=cleaned,
+        )
+    except Exception as e:
+        logger.error(f"聊天发朋友圈：生成文案失败 - 用户 '{user_id}': {e}")
+        _workspace_send_text(user_id, sender_name, username, cleaned, "这次朋友圈文案没想好，先没发；等会儿我再试。", True)
+        _finish("error", "文案生成失败")
+        return {'handled': True, 'reply_sent': True, 'label': '朋友圈失败', 'elapsed': time.time() - started}
+    if _cancel_check():
+        _finish("canceled", "用户叫停")
+        return {'handled': True, 'reply_sent': ack_ok, 'label': '朋友圈(已取消)', 'elapsed': time.time() - started}
+
+    # 2) Reuse existing photos / generate only what's missing.
+    try:
+        images, selfie_count, landscape_count, reused, generated = _select_moments_assets(
+            user_id, decision, want_nine=want_nine, cleaned=cleaned, cancel_check=_cancel_check
+        )
+    except _GlobalActionCancelled:
+        logger.info(f"聊天发朋友圈被用户叫停（出图阶段）- 用户 '{user_id}'")
+        _finish("canceled", "用户叫停")
+        return {'handled': True, 'reply_sent': ack_ok, 'label': '朋友圈(已取消)', 'elapsed': time.time() - started, 'cancelled': True}
+    except Exception as e:
+        logger.error(f"聊天发朋友圈：准备图片失败 - 用户 '{user_id}': {e}", exc_info=True)
+        images, selfie_count, landscape_count, reused, generated = [], 0, 0, 0, 0
+    if _cancel_check():
+        _finish("canceled", "用户叫停")
+        return {'handled': True, 'reply_sent': ack_ok, 'label': '朋友圈(已取消)', 'elapsed': time.time() - started}
+    if want_nine and not images:
+        logger.error(f"聊天发朋友圈：九宫格没有可用图片 - 用户 '{user_id}'")
+        _workspace_send_text(user_id, sender_name, username, cleaned, "九宫格的照片没准备好，先没发；我再补几张。", True)
+        _finish("error", "九宫格图片准备失败")
+        return {'handled': True, 'reply_sent': True, 'label': '朋友圈失败', 'elapsed': time.time() - started}
+
+    # 3) Publish (single attempt; never retry after a click may have happened).
+    logger.info(
+        f"聊天发朋友圈：准备发布 - 用户 '{user_id}'，隐私={privacy}，图片={len(images)} 张"
+        f"（自拍 {selfie_count} / 风景 {landscape_count}，复用 {reused}，新生成 {generated}）"
+    )
+    ok, retryable, err = _moments_publish(text, image_paths=images, privacy=privacy)
+    if not ok:
+        logger.error(f"聊天发朋友圈失败 - 用户 '{user_id}': {err}（retryable={retryable}）")
+        _workspace_send_text(
+            user_id, sender_name, username, cleaned,
+            f"朋友圈没发出去：{_workspace_safe_text(str(err)[:160])}" + ("；我回头再试，不会重复发。" if retryable else "。为避免重复发，我先不自动重试。"),
+            True,
+        )
+        _finish("error", f"发布失败：{str(err)[:120]}")
+        return {'handled': True, 'reply_sent': True, 'label': '朋友圈失败', 'elapsed': time.time() - started}
+
+    count_label = f"{len(images)}张" if want_nine else ""
+    if want_nine and images:
+        bits = []
+        if selfie_count:
+            bits.append(f"{selfie_count}张自拍")
+        if landscape_count:
+            bits.append(f"{landscape_count}张风景")
+        detail_txt = "、".join(bits) if bits else f"{len(images)}张照片"
+        confirmation = f"发好了，九宫格朋友圈——{detail_txt}。你看看喜不喜欢，想换哪张跟我说。"
+    else:
+        confirmation = "发好了，朋友圈。你看看喜不喜欢。"
+    if privacy == "仅自己可见":
+        confirmation += "（设成了仅自己可见）"
+    conf_ok = _workspace_send_text(user_id, sender_name, username, cleaned, confirmation, False)
+    _store_context_round(user_id, cleaned, confirmation)
+    _finish("done", f"已发布{count_label}朋友圈（{selfie_count}自拍/{landscape_count}风景）" if want_nine else "已发布朋友圈")
+
+    # Record in moments state so auto Moments avoids repeating and status is visible.
+    try:
+        if state is None:
+            state = moments_api.load_state(MOMENTS_STATE_FILE, now=now_dt)
+        _moments_record_success(
+            state, slot=f"chat:{_moments_action_id or int(time.time())}", text=text, privacy=privacy,
+            image=(images[0] if images else ""), source="chat", now_epoch=time.time(),
+        )
+        moments_api.save_state(MOMENTS_STATE_FILE, state, now=now_dt)
+    except Exception as e:
+        logger.debug(f"记录聊天朋友圈状态失败（忽略）: {e}")
+
+    if want_nine and images:
+        _replace_photo_promise_facts(f"{selfie_count + landscape_count}张")
+    elapsed = time.time() - started
+    logger.info(
+        f"⏱ 聊天发朋友圈完成 - 用户 '{user_id}': {len(images)} 张图，复用 {reused}，新生成 {generated}，耗时 {elapsed:.2f}s"
+    )
+    return {'handled': True, 'reply_sent': bool(ack_ok or conf_ok), 'label': '发朋友圈', 'elapsed': elapsed,
+            'images': len(images), 'reused': reused, 'generated': generated}
+
+
 def process_user_messages(user_id):
     """处理指定用户的消息队列；按快速过滤/URL 为 DeepSeek 回复附加服务端工具（联网搜索/读取链接）。"""
     global can_send_messages # 引用全局变量
@@ -4775,6 +5234,23 @@ def process_user_messages(user_id):
     tool_labels = []
 
     try:
+        # --- 4.8.0：全局行动路由（先理解“发朋友圈/发九宫格/发照片”的真实意图） ---
+        if not is_auto_message:
+            _action_t0 = time.time()
+            try:
+                action_outcome = _handle_global_brain_action(user_id, sender_name, username, merged_message)
+            except Exception as e:
+                logger.error(f"全局行动处理异常 (用户 {user_id}): {e}", exc_info=True)
+                action_outcome = None
+            if action_outcome is not None:
+                _action_elapsed = float(action_outcome.get('elapsed') or (time.time() - _action_t0))
+                timing_reply_sent = bool(action_outcome.get('reply_sent'))
+                tool_labels = [str(action_outcome.get('label') or '全局行动')]
+                logger.info(
+                    f"⏱ 全局行动 - 用户 '{sender_name}': 耗时 {_action_elapsed:.2f}s | {tool_labels[0]}"
+                )
+                return
+
         # --- 工作区命令/任务优先（主动消息不进入工作区流程；普通聊天返回 None 继续走原回复） ---
         if not is_auto_message:
             _ws_t0 = time.time()
@@ -7426,17 +7902,32 @@ def _life_current_summary():
         return ''
 
 
-def _build_proactive_message(formatted_now, auto_message_text):
-    """构造主动消息内容：包含当前生活摘要，让主动消息与生活状态一致。"""
+def _build_proactive_message(formatted_now, auto_message_text, user_id=None):
+    """构造主动消息内容：结合全局大脑与生活状态，优先延续最近的对话/约定。
+
+    4.8.0：不再让主动消息每次只汇报“我在上课/冲胶卷”；先看你们最近聊到哪、
+    有没有没做完的事，再自然开口。
+    """
     content = f"触发主动发消息：[{formatted_now}] {auto_message_text}"
-    summary = _life_current_summary()
-    if summary:
+    brain_text = ''
+    if user_id:
+        try:
+            brain_text = global_brain_api.format_brain_block(
+                chat=str(user_id), is_group=_brain_chat_is_group(user_id), path=GLOBAL_BRAIN_FILE
+            )
+        except Exception as e:
+            logger.debug(f"主动消息读取全局大脑失败: {e}")
+    if brain_text:
         content += (
-            f"\n（你此刻的生活状态：{summary}。请结合当前时间和正在做的事自然地主动找对方；"
-            "不要主动提及系统设定、生活安排表或记忆库。）"
+            "\n（你记得你们最近的事：\n" + brain_text[:1500]
+            + "\n请接着你们最近聊过的话题、没做完的约定或对方近况自然地主动开口，不要只汇报生活状态；"
+            "不要重复上一条主动消息；不要提系统设定、记忆库或生活安排表。）"
         )
     else:
-        content += "\n（请结合当前时间自然地主动找对方。）"
+        content += "\n（请结合你和对方最近聊过的事自然地主动找对方，不要只汇报生活状态，不要提系统设定。）"
+    summary = _life_current_summary()
+    if summary:
+        content += f"\n（你此刻的生活状态（只作背景，不要每条都复述）：{summary}。）"
     return content
 
 
@@ -7480,8 +7971,17 @@ def _global_memory_moments_block(limit=5):
 
 
 def _build_runtime_prompt_context(user_id=None):
-    """所有正常聊天/workspace 共享的运行时上下文（生活状态 + 全局记忆）。"""
+    """所有正常聊天/workspace 共享的运行时上下文（全局大脑 + 生活状态 + 全局记忆 + 行为准则）。"""
     blocks = []
+    try:
+        if user_id:
+            brain_text = global_brain_api.format_brain_block(
+                chat=str(user_id), is_group=_brain_chat_is_group(user_id), path=GLOBAL_BRAIN_FILE
+            )
+            if brain_text:
+                blocks.append(brain_text)
+    except Exception as e:
+        logger.debug(f"注入全局大脑失败: {e}")
     try:
         life_text = _life_prompt_block()
         if life_text:
@@ -7494,7 +7994,164 @@ def _build_runtime_prompt_context(user_id=None):
             blocks.append(memory_text)
     except Exception as e:
         logger.debug(f"注入全局记忆失败: {e}")
+    try:
+        blocks.append(global_brain_api.BEHAVIOR_GUIDE)
+    except Exception:
+        pass
     return "\n\n".join(blocks)
+
+
+# --------------------------------------------------------------------------- 全局大脑（4.8.0）
+
+def _brain_chat_is_group(chat):
+    """Best-effort group detection without UIA traversal (cache/override only)."""
+    try:
+        override = _chat_type_override(chat)
+        if override is not None:
+            return bool(override)
+    except Exception:
+        pass
+    try:
+        with group_cache_lock:
+            cached = group_chat_cache.get(chat)
+        if cached is not None:
+            return bool(cached)
+    except Exception:
+        pass
+    return False
+
+
+def _brain_privacy(chat):
+    return "group" if _brain_chat_is_group(chat) else "private"
+
+
+def _brain_note_incoming(chat, text, *, ts=None):
+    """Called from the listener thread as soon as a user message is queued.
+
+    Updates the rolling global memory immediately and lets a running photo or
+    Moments action notice cancellation/redirection within seconds.
+    """
+    try:
+        result = global_brain_api.note_incoming_message(
+            str(chat), str(text or ""), privacy=_brain_privacy(chat), ts=ts, path=GLOBAL_BRAIN_FILE
+        )
+        if result.get("canceled"):
+            logger.info(
+                f"全局大脑：收到对当前行动的调整（chat={chat}，重定向={result.get('redirect') or '无'}），将尽快中止当前行动。"
+            )
+        return result
+    except Exception as e:
+        logger.debug(f"全局大脑记录用户消息失败: {e}")
+        return {}
+
+
+def _brain_note_assistant(chat, text, *, ts=None):
+    try:
+        global_brain_api.record_assistant_message(
+            str(chat), str(text or ""), privacy=_brain_privacy(chat), ts=ts, path=GLOBAL_BRAIN_FILE
+        )
+    except Exception as e:
+        logger.debug(f"全局大脑记录助手消息失败: {e}")
+
+
+def _brain_prompt_block(user_id):
+    try:
+        return global_brain_api.format_brain_block(
+            chat=str(user_id or ""), is_group=_brain_chat_is_group(user_id), path=GLOBAL_BRAIN_FILE
+        )
+    except Exception:
+        return ""
+
+
+_CONTEXT_STAMP_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})[^\]]*?\b(\d{2}:\d{2}:\d{2})\]\s*")
+
+
+def _seed_global_brain_from_contexts():
+    """Seed the rolling working memory from existing chat_contexts on first run."""
+    try:
+        if global_brain_api.load_brain(GLOBAL_BRAIN_FILE).get("recent_messages"):
+            return
+        try:
+            load_chat_contexts()
+            contexts = {str(k): list(v) for k, v in chat_contexts.items() if isinstance(v, list)}
+        except Exception:
+            contexts = {}
+        if not contexts:
+            return
+        now_dt = datetime.now()
+        added = 0
+        for chat, entries in contexts.items():
+            for idx, entry in enumerate(entries[-8:]):
+                if not isinstance(entry, dict):
+                    continue
+                role = str(entry.get("role") or "")
+                raw = str(entry.get("content") or "")
+                if not raw.strip() or "触发主动发消息" in raw:
+                    continue
+                stamp = now_dt.timestamp() - (len(entries) - idx) * 60
+                m = _CONTEXT_STAMP_RE.match(raw)
+                if m:
+                    try:
+                        stamp = datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S").timestamp()
+                    except Exception:
+                        pass
+                    raw = _CONTEXT_STAMP_RE.sub("", raw, count=1)
+                if role == "user":
+                    _brain_note_incoming(chat, raw, ts=stamp)
+                elif role == "assistant":
+                    _brain_note_assistant(chat, raw, ts=stamp)
+                added += 1
+        if added:
+            logger.info(f"全局大脑已从现有聊天上下文初始化（{added} 条最近消息）。")
+    except Exception as e:
+        logger.warning(f"初始化全局大脑失败（已忽略）: {e}")
+
+
+def _refresh_global_brain_if_due(now=None):
+    """Background summary every ~75s when new messages exist."""
+    try:
+        brain = global_brain_api.load_brain(GLOBAL_BRAIN_FILE)
+        now_epoch = time.time() if now is None else float(now)
+        if not global_brain_api.has_news_since_summary(
+            brain, min_interval=GLOBAL_BRAIN_SUMMARY_MIN_INTERVAL, now=now_epoch
+        ):
+            return False
+        facts_text = ''
+        try:
+            facts_text = global_memory_api.format_global_memory_for_prompt(
+                GLOBAL_MEMORY_FILE, max_facts=20, max_chars=1200
+            ) or ''
+        except Exception:
+            pass
+        messages = global_brain_api.build_brain_update_messages(
+            brain, brain.get("recent_messages") or [], facts_text=facts_text, path=GLOBAL_BRAIN_FILE
+        )
+        reply = generate_text_with_deepseek(messages, tag='全局大脑', max_tokens=800, max_retries=0, timeout=45)
+        summary = global_brain_api.parse_brain_summary(reply)
+        if not summary:
+            logger.warning("全局大脑摘要解析失败（保留旧摘要）")
+            return False
+        global_brain_api.apply_summary(summary, path=GLOBAL_BRAIN_FILE, ts=now_epoch)
+        logger.info(
+            f"全局大脑已更新：话题={summary.get('topics') or []}；计划={summary.get('plans') or []}；"
+            f"未完成={summary.get('open_loops') or []}；重点={(summary.get('current_focus') or '')[:80]}"
+        )
+        return True
+    except Exception as e:
+        logger.warning(f"全局大脑摘要更新失败（继续使用启发式事件）: {e}")
+        return False
+
+
+def _cleanup_obsolete_global_facts():
+    try:
+        removed = global_memory_api.drop_obsolete_facts(GLOBAL_MEMORY_FILE)
+        if removed:
+            logger.info(
+                "全局记忆已清理过时事实 %d 条：" % len(removed)
+                + "；".join(str(f.get("text") or "")[:60] for f in removed[:5])
+            )
+    except Exception as e:
+        logger.warning(f"清理过时全局事实失败（已忽略）: {e}")
 
 
 # --------------------------------------------------------------------------- 全局记忆定期提取
@@ -7776,6 +8433,10 @@ def life_global_manager():
             _maybe_extract_global_memory()
         except Exception as e:
             logger.error(f"全局记忆提取异常（线程继续）: {e}", exc_info=True)
+        try:
+            _refresh_global_brain_if_due()
+        except Exception as e:
+            logger.error(f"全局大脑摘要异常（线程继续）: {e}", exc_info=True)
         if _life_global_stop_event.wait(60):
             break
 
@@ -8059,7 +8720,7 @@ def _moments_global_memory_context(limit=5):
         return ''
 
 
-def _moments_generate_text(configured_prompt, recent_texts, now_dt):
+def _moments_generate_text(configured_prompt, recent_texts, now_dt, request_text=''):
     """生成并清洗一条朋友圈文案；失败抛异常（调用方记录并重试/标记）。"""
     life_text = ''
     global_memory = ''
@@ -8071,12 +8732,25 @@ def _moments_generate_text(configured_prompt, recent_texts, now_dt):
         global_memory = _moments_global_memory_context(5) or ''
     except Exception as memory_err:
         logger.warning(f"读取朋友圈全局记忆扩展失败（忽略）: {memory_err}")
+    extras = []
+    if global_memory:
+        extras.append(global_memory)
+    try:
+        brain_state = global_brain_api.format_state_for_moments(path=GLOBAL_BRAIN_FILE)
+        if brain_state:
+            extras.append(brain_state)
+    except Exception as brain_err:
+        logger.debug(f"读取朋友圈全局大脑失败: {brain_err}")
+    request_clean = str(request_text or '').strip()
+    if request_clean:
+        extras.append("【这次发朋友圈的由头（对方刚说的）】\n" + request_clean[:600])
+    combined_memory = "\n\n".join(extras)
     messages = moments_api.build_moment_prompt(
         configured_prompt,
         now_dt,
         recent_texts,
         life_context=life_text,
-        global_memory=global_memory,
+        global_memory=combined_memory,
     )
     t0 = time.time()
     reply = _generate_text_with_deepseek(messages, tag='朋友圈', max_tokens=600, max_retries=1)
@@ -8144,18 +8818,36 @@ def _moments_coerce_bool(value, default=True):
     return bool(default)
 
 
-def _moments_publish(text, image_path, privacy):
+def _moments_publish(text, image_path=None, privacy="公开", image_paths=None):
     """调用 wx.PublishMoment，返回 (ok, retryable, error_message)。
 
     契约：bool 假值/status=失败 表示失败；data.retryable=False 表示已点击/结果
     不确定，绝不能重试；retryable True/缺失表示发布前失败可重试。调用接口直接
     抛异常时结果同样不确定，按不可重试处理，避免重复发布。
+    4.8.0：image_paths 可传多张图（九宫格）；旧调用 image_path 单图兼容。
     """
     publisher = getattr(wx, 'PublishMoment', None)
     if not callable(publisher):
         return False, True, '当前微信后端不支持发朋友圈'
+    paths = []
+    if image_paths:
+        try:
+            paths = [str(p) for p in image_paths if str(p or '').strip()]
+        except TypeError:
+            paths = [str(image_paths)]
     try:
-        resp = publisher(text, image_path=image_path, privacy=privacy)
+        if len(paths) > 1:
+            try:
+                resp = publisher(text, image_paths=paths, privacy=privacy)
+            except TypeError as sig_err:
+                if "image_paths" not in str(sig_err):
+                    raise
+                logger.warning("当前 wx.PublishMoment 不支持多图，回退为单图发布（九宫格未生效）。")
+                resp = publisher(text, image_path=paths[0], privacy=privacy)
+        elif len(paths) == 1:
+            resp = publisher(text, image_path=paths[0], privacy=privacy)
+        else:
+            resp = publisher(text, image_path=image_path, privacy=privacy)
     except Exception as e:
         logger.error(f"朋友圈发布接口异常（结果不确定，不重试）: {type(e).__name__}: {e}", exc_info=True)
         return False, False, f'发布结果不确定（不重试）: {type(e).__name__}: {e}'
@@ -8201,7 +8893,7 @@ def _moments_record_success(state, *, slot, text, privacy, image, source, now_ep
             'text': str(text),
             'privacy': moments_api.normalize_privacy(privacy),
             'image': str(image or ''),
-            'source': 'trigger' if source == 'trigger' else 'auto',
+            'source': 'trigger' if source == 'trigger' else ('chat' if source == 'chat' else 'auto'),
         }
     )
     state['recent_posts'] = posts[-20:]
@@ -8675,6 +9367,9 @@ def main():
 
         # 从 CHAT_TYPE_OVERRIDES 预置私聊/群聊缓存（避免启动 UIA 探测；动态覆盖仍优先）
         seed_group_chat_cache_from_overrides()
+        # 4.8.0：清理过时全局事实 + 从现有聊天初始化全局大脑
+        _cleanup_obsolete_global_facts()
+        _seed_global_brain_from_contexts()
 
         # --- 初始化 ---
         logger.info("\033[32m初始化微信接口和清理临时文件...\033[0m")

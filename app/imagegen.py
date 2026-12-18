@@ -89,6 +89,27 @@ class ImageGenError(RuntimeError):
     """User-facing image generation failure."""
 
 
+class ImageGenCancelled(ImageGenError):
+    """Generation was cancelled by the caller (e.g. global-brain active action)."""
+
+
+def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
+    """Raise :class:`ImageGenCancelled` when ``cancel_check()`` is truthy.
+
+    A callback error is treated as "not cancelled" so a buggy cancel probe can
+    never make generation fail.  ``None`` keeps the old behavior (no checks).
+    """
+    if cancel_check is None:
+        return
+    try:
+        cancelled = bool(cancel_check())
+    except Exception as exc:
+        logger.debug("imagegen cancel_check failed (ignored): %s", exc)
+        return
+    if cancelled:
+        raise ImageGenCancelled("已取消")
+
+
 # --------------------------------------------------------------------------- config
 def _cfg() -> dict[str, Any]:
     try:
@@ -723,28 +744,68 @@ def _error_from_history(entry: dict[str, Any]) -> str:
     return f"ComfyUI 生成失败（{status.get('status_str') or 'unknown'}）"
 
 
+def _remove_pending_prompt(base: str, prompt_id: str) -> bool:
+    """Best-effort removal of one *pending* prompt from ComfyUI's queue.
+
+    Never deletes a running prompt or any other prompt.  Failures are ignored.
+    """
+    if not prompt_id:
+        return False
+    session = None
+    try:
+        session = _http_session()
+        q_resp = session.get(base + "/queue", timeout=5)
+        q = q_resp.json() if getattr(q_resp, "status_code", 200) == 200 else {}
+        pending = q.get("queue_pending") if isinstance(q, dict) else None
+        pending_ids = []
+        for item in pending or []:
+            if isinstance(item, (list, tuple)) and len(item) > 1:
+                pending_ids.append(str(item[1]))
+        if prompt_id not in pending_ids:
+            return False
+        session.post(base + "/queue", json={"delete": [prompt_id]}, timeout=5)
+        logger.info("已从 ComfyUI 队列移除待执行任务: %s", prompt_id)
+        return True
+    except Exception as exc:
+        logger.debug("移除 ComfyUI 待执行任务失败（忽略）: %s", exc)
+        return False
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
 def _submit_and_wait(
     base: str,
     workflow: dict[str, Any],
     *,
     timeout: float,
     label: str,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    _check_cancel(cancel_check)
     payload = {"prompt": workflow, "client_id": f"wechatbot-{uuid.uuid4().hex[:10]}"}
-    resp = _post_json(base, "/prompt", payload)
-    prompt_id = str(resp.get("prompt_id") or "")
-    node_errors = resp.get("node_errors") or {}
-    if node_errors:
-        raise ImageGenError(f"{label} 工作流校验失败：{json.dumps(node_errors, ensure_ascii=False)[:400]}")
-    if not prompt_id:
-        raise ImageGenError(f"{label} 未返回任务 ID：{str(resp)[:200]}")
+    prompt_id = ""
     t0 = time.monotonic()
     deadline = t0 + timeout
-    session = _http_session()
+    session = None
     last_note = 0.0
     try:
+        resp = _post_json(base, "/prompt", payload)
+        prompt_id = str(resp.get("prompt_id") or "")
+        node_errors = resp.get("node_errors") or {}
+        if node_errors:
+            raise ImageGenError(f"{label} 工作流校验失败：{json.dumps(node_errors, ensure_ascii=False)[:400]}")
+        if not prompt_id:
+            raise ImageGenError(f"{label} 未返回任务 ID：{str(resp)[:200]}")
+        _check_cancel(cancel_check)
+        session = _http_session()
         while time.monotonic() < deadline:
+            _check_cancel(cancel_check)
             time.sleep(1.0)
+            _check_cancel(cancel_check)
             try:
                 r = session.get(f"{base}/history/{prompt_id}", timeout=15)
                 if r.status_code == 200:
@@ -774,11 +835,19 @@ def _submit_and_wait(
             f"{label} 超时（{int(timeout)} 秒）。ComfyUI 可能仍在处理或显存不足；请查看 ComfyUI 窗口后重试，"
             "或在设置中增大图像生成超时。"
         )
+    except ImageGenCancelled:
+        if prompt_id:
+            try:
+                _remove_pending_prompt(base, prompt_id)
+            except Exception:
+                pass
+        raise
     finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 def _download_image(base: str, image_info: dict[str, Any]) -> bytes:
@@ -1054,12 +1123,19 @@ def generate_image(
     request_text: str = "",
     on_stage: Callable[[str], None] | None = None,
     keep_source: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Generate a 720P image and SeedVR2-upscale it to 2K in *workspace*.
 
     Returns a result dict with the saved PNG path (``path`` / ``rel_path``),
     dimensions, prompt, seed and timing.  Raises :class:`ImageGenError`.
+
+    ``cancel_check`` is optional.  When it returns truthy the pipeline raises
+    :class:`ImageGenCancelled` ("已取消") at the next safe point (before/after
+    each stage and inside the polling loop) and stops waiting/downloading/
+    upscaling.  Existing callers that omit it keep the exact old behavior.
     """
+    _check_cancel(cancel_check)
     cfg = _cfg()
     if not image_generation_enabled(cfg):
         raise ImageGenError("图像生成已在设置中关闭。可在「设置 → 模型 → 图像生成」中开启。")
@@ -1086,10 +1162,12 @@ def generate_image(
             except Exception:
                 pass
 
+    _check_cancel(cancel_check)
     # Fast local preflight (connectivity + models) before doing any work.
     pre = check_comfy(timeout=5.0)
     if not pre.get("ok"):
         raise ImageGenError(str(pre.get("error") or "本地 ComfyUI 不可用"))
+    _check_cancel(cancel_check)
 
     # Optional DeepSeek polish of the visual prompt; fall back to raw text.
     final_prompt = raw_prompt
@@ -1097,12 +1175,14 @@ def generate_image(
         enhance = should_enhance_prompt(raw_prompt, request_text)
     enhanced = False
     if enhance:
+        _check_cancel(cancel_check)
         stage("正在润色画面描述…")
         final_prompt, enhanced = enhance_prompt(
             raw_prompt,
             context_messages,
             orientation=orientation,
         )
+        _check_cancel(cancel_check)
 
     # Ensure output location inside this chat's workspace.
     try:
@@ -1126,14 +1206,21 @@ def generate_image(
         tmp_dir = Path(tmp)
         try:
             # --- stage 1: Z-Image-Turbo 720P ---
+            _check_cancel(cancel_check)
             stage(f"正在用 Z-Image-Turbo 生成 {base_w}×{base_h}（720P）画面…")
             t0 = time.monotonic()
             z_wf = _zimage_workflow(final_prompt, base_w, base_h, seed, z_model)
-            entry = _submit_and_wait(base_url, z_wf, timeout=timeout, label="Z-Image-Turbo 720P 生成")
+            entry = _submit_and_wait(
+                base_url, z_wf, timeout=timeout, label="Z-Image-Turbo 720P 生成",
+                cancel_check=cancel_check,
+            )
+            _check_cancel(cancel_check)
             images = ((entry.get("outputs") or {}).get("10") or {}).get("images") or []
             if not images:
                 raise ImageGenError("Z-Image-Turbo 没有返回图片输出")
+            _check_cancel(cancel_check)
             src_bytes = _download_image(base_url, images[0])
+            _check_cancel(cancel_check)
             src_path = tmp_dir / "source_720p.png"
             src_path.write_bytes(src_bytes)
             src_w, src_h = _save_png(tmp_dir / "source_check.png", src_bytes)
@@ -1141,16 +1228,24 @@ def generate_image(
             logger.info("Z-Image 720P done: %sx%s %.1fs", src_w, src_h, stages["generate"])
 
             # --- stage 2: SeedVR2 7B -> 2K ---
+            _check_cancel(cancel_check)
             stage(f"720P 已生成，正在用 SeedVR2 7B 超分到 {target_w}×{target_h}（2K）…")
             t1 = time.monotonic()
             input_name = _upload_image(base_url, src_path)
+            _check_cancel(cancel_check)
             multiplier = UPSCALE_FACTOR
             s_wf = _seedvr2_workflow(input_name, multiplier, s_model)
-            s_entry = _submit_and_wait(base_url, s_wf, timeout=timeout, label="SeedVR2 7B 2K 超分")
+            s_entry = _submit_and_wait(
+                base_url, s_wf, timeout=timeout, label="SeedVR2 7B 2K 超分",
+                cancel_check=cancel_check,
+            )
+            _check_cancel(cancel_check)
             s_images = ((s_entry.get("outputs") or {}).get("11") or {}).get("images") or []
             if not s_images:
                 raise ImageGenError("SeedVR2 7B 没有返回超分图片")
+            _check_cancel(cancel_check)
             out_bytes = _download_image(base_url, s_images[0])
+            _check_cancel(cancel_check)
             out_w, out_h = _save_png(target, out_bytes)
             stages["upscale"] = round(time.monotonic() - t1, 2)
             logger.info("SeedVR2 2K done: %sx%s %.1fs -> %s", out_w, out_h, stages["upscale"], target)

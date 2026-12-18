@@ -54,6 +54,13 @@ DEFAULT_MAX_FACTS = 80
 DEFAULT_IMPORTANCE = 5
 MIN_IMPORTANCE = 1
 MAX_IMPORTANCE = 10
+OBSOLETE_FACT_PATTERNS = (
+    "不愿用AI生成",
+    "不愿用 AI 生成",
+    "坚持自拍要自己拍",
+    "自己拍不愿意用",
+)
+
 MAX_EXTRACTED_FACTS = 10
 DEFAULT_MAX_CHARS = 1800
 PROMPT_HEADER = "【全局记忆（跨聊天共享）】"
@@ -402,6 +409,32 @@ def add_facts(
     with _locked_file(target):
         state = _load_state_from_disk(target)
         facts: list[dict[str, Any]] = state["facts"]
+        # Conflict resolution: a new item may name old facts it supersedes.
+        replace_texts: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            raw_replaces = item.get("replaces")
+            if raw_replaces is None:
+                raw_replaces = item.get("replace") if item.get("replace") is not None else item.get("supersedes")
+            if isinstance(raw_replaces, str):
+                raw_replaces = [raw_replaces]
+            if isinstance(raw_replaces, (list, tuple)):
+                for value in raw_replaces:
+                    text_value = _normalize_whitespace(value)
+                    if text_value:
+                        replace_texts.append(text_value)
+        if replace_texts:
+            def _superseded(fact: Mapping[str, Any]) -> bool:
+                old_text = _normalize_whitespace(fact.get("text"))
+                old_key = _dedupe_key(old_text)
+                for replacement in replace_texts:
+                    if _dedupe_key(replacement) == old_key:
+                        return True
+                    if len(replacement) >= 6 and replacement.casefold() in old_text.casefold():
+                        return True
+                return False
+            facts = [fact for fact in facts if not _superseded(fact)]
         by_key: dict[str, dict[str, Any]] = {_dedupe_key(f["text"]): f for f in facts}
         used_ids: set[str] = {f["id"] for f in facts}
         now_epoch = int(time.time())
@@ -463,6 +496,45 @@ def add_facts(
         normalized = _normalize_state(state, for_save=True, now_epoch=now_epoch)
         _atomic_write_json(target, normalized)
     return added
+
+
+def drop_obsolete_facts(path: Path | str | None = None, patterns: Iterable[str] | None = None,
+                        *, backup: bool = True) -> list[dict[str, Any]]:
+    """Remove facts made obsolete by a product behaviour change.
+
+    Backs up the existing file (``.bak_cleanup_<timestamp>``) before writing.
+    Returns the removed facts.  This is intentionally narrow: only facts matching
+    an explicit obsolete pattern are removed; normal memories are untouched.
+    """
+    target = _resolve_path(path)
+    words = [str(p).strip() for p in (patterns if patterns is not None else OBSOLETE_FACT_PATTERNS) if str(p).strip()]
+    if not words:
+        return []
+    removed: list[dict[str, Any]] = []
+    with _locked_file(target):
+        state = _load_state_from_disk(target)
+        facts = state.get("facts") or []
+        keep: list[dict[str, Any]] = []
+        for fact in facts:
+            text_value = str(fact.get("text") or "")
+            if any(word.casefold() in text_value.casefold() for word in words):
+                removed.append(dict(fact))
+            else:
+                keep.append(fact)
+        if not removed:
+            return []
+        if backup:
+            try:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                backup_path = target.with_name(target.name + f".bak_cleanup_{stamp}")
+                backup_path.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
+            except Exception:
+                pass
+        state["facts"] = keep
+        now_epoch = int(time.time())
+        state["updated_at"] = max(now_epoch, int(state.get("updated_at") or 0) + 1)
+        _atomic_write_json(target, _normalize_state(state, for_save=True, now_epoch=now_epoch))
+    return removed
 
 
 def remove_fact(fact_id: Any, path: Path | str | None = None) -> bool:
@@ -658,8 +730,11 @@ def build_extraction_messages(
         "5. 角色自身的长期设定（身份、住处、日常状态等稳定信息）。\n"
         "不要提取：一次性的寒暄、临时情绪、当天的零碎安排、重复内容、无依据的猜测或编造。\n"
         "严禁提取密码、验证码、银行卡号、身份证号、API Key 等敏感信息。\n"
+        "事实会随时间变化：如果新消息推翻了已有事实（例如对方现在愿意用 AI 生成自拍、已经完成/取消了某个约定），"
+        "请输出新的正确事实，并在 replaces 中填写被推翻的旧事实原文（或其中一段能唯一识别的片段）；"
+        "不要把已经过时/矛盾的旧事实继续保留。\n"
         f"最多输出 {limit} 条；只输出 JSON 数组，不要输出解释、Markdown 代码块或任何前后缀。\n"
-        'JSON 数组元素格式：{"text": "一句简洁的中文事实陈述", "importance": 1到10的整数}。'
+        'JSON 数组元素格式：{"text": "一句简洁的中文事实陈述", "importance": 1到10的整数, "replaces": ["旧事实原文或片段（可选）"]}。'
         "importance 表示长期重要程度（1=不太重要，10=非常重要）。"
     )
     user_prompt = (
@@ -667,7 +742,8 @@ def build_extraction_messages(
         f"已有全局事实：\n{existing_block}\n\n"
         f"新的聊天记录：\n{new_block}\n\n"
         "只输出 JSON 数组，例如："
-        '[{"text": "小明是角色的大学室友，喜欢打篮球", "importance": 7}]。'
+        '[{"text": "小明是角色的大学室友，喜欢打篮球", "importance": 7}]；'
+        '若推翻旧事实则加 "replaces": ["旧事实片段"]。'
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -771,7 +847,18 @@ def _facts_from_json_value(value: Any) -> list[dict[str, Any]] | None:
         if key in seen:
             continue
         seen.add(key)
-        result.append({"text": text, "importance": importance})
+        fact: dict[str, Any] = {"text": text, "importance": importance}
+        if isinstance(item, Mapping):
+            raw_replaces = item.get("replaces")
+            if raw_replaces is None:
+                raw_replaces = item.get("replace") if item.get("replace") is not None else item.get("supersedes")
+            if isinstance(raw_replaces, str):
+                raw_replaces = [raw_replaces]
+            if isinstance(raw_replaces, (list, tuple)):
+                replaces = [_normalize_whitespace(x) for x in raw_replaces if _normalize_whitespace(x)]
+                if replaces:
+                    fact["replaces"] = replaces[:5]
+        result.append(fact)
         if len(result) >= MAX_EXTRACTED_FACTS:
             break
     return result
@@ -912,4 +999,6 @@ __all__ = [
     "format_global_memory_for_prompt",
     "build_extraction_messages",
     "parse_extracted_facts",
+    "OBSOLETE_FACT_PATTERNS",
+    "drop_obsolete_facts",
 ]

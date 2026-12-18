@@ -47,6 +47,9 @@ wxbot —— 兼容层
 #   * 4.6.0 新增 `AcceptFriendRequests(max_accept, dry_run)`：从 general.db
 #     FMessageTable 判断有无 incoming 申请，再在「通讯录 → 新的朋友」/通知弹层里
 #     点击「接受/同意/通过验证」；不直接写数据库，无申请时不抢窗口。
+#   * 4.8.0 `PublishMoment` 支持多图（1..9 张九宫格）：新增 `image_paths=`，
+#     兼容旧 `image_path=`；文件选择框粘贴带引号的多路径，失败时清理文件框/草稿
+#     并回退纯文字；`dry_run=True` 仍只编辑校验后丢弃、绝不点击发表。
 # ---------------------------------------------------------------------------
 
 import glob
@@ -2060,6 +2063,293 @@ class WeChat(_BaseWeChat):
             pass
         return None, None
 
+    @staticmethod
+    def _moment_normalize_images(image_path=None, image_paths=None):
+        """合并 image_path/image_paths，去重、过滤无效文件、最多 9 张。
+
+        返回绝对路径列表（顺序为输入顺序，越界/重复/无效条目被忽略并记录 warning）。
+        旧调用只传 image_path 时行为与 4.6.0 一致（有效则 1 张，否则纯文字）。
+        """
+        raw = []
+        if image_path:
+            raw.append(image_path)
+        if image_paths is not None:
+            if isinstance(image_paths, (str, os.PathLike)):
+                raw.append(image_paths)
+            else:
+                try:
+                    raw.extend(list(image_paths))
+                except (TypeError, ValueError):
+                    raw.append(image_paths)
+        valid = []
+        seen = set()
+        ignored = 0
+        overflow = 0
+        for item in raw:
+            if item is None:
+                continue
+            try:
+                text = str(item).strip()
+            except Exception:
+                continue
+            if not text:
+                continue
+            if not os.path.isfile(text):
+                ignored += 1
+                wxlog.warning("朋友圈配图不存在或不是文件，已忽略: %s", text)
+                continue
+            abs_path = os.path.abspath(text)
+            key = os.path.normcase(abs_path)
+            if key in seen:
+                continue
+            if len(valid) >= 9:
+                overflow += 1
+                continue
+            seen.add(key)
+            valid.append(abs_path)
+        if overflow:
+            wxlog.warning("朋友圈最多支持 9 张图片，已截断 %d 张多余图片", overflow)
+        return valid
+
+    @staticmethod
+    def _moment_format_dialog_paths(image_paths):
+        """Windows 文件选择框文件名栏的多路径格式：每个路径带双引号、空格分隔。"""
+        return " ".join('"' + os.path.abspath(str(path)) + '"' for path in image_paths)
+
+    def _moment_cleanup_file_dialog(self):
+        """尽力关闭残留的文件选择对话框；失败忽略。"""
+        try:
+            import ctypes
+            import pyautogui
+            dlg = self._moment_find_file_dialog()
+            if not dlg:
+                return False
+            try:
+                ctypes.windll.user32.SetForegroundWindow(dlg)
+            except Exception:
+                pass
+            time.sleep(0.25)
+            pyautogui.press("esc")
+            time.sleep(0.35)
+            return True
+        except Exception as exc:
+            wxlog.debug("关闭朋友圈文件选择框失败（忽略）: %s", exc)
+            return False
+
+    def _moment_paste_paths_into_dialog(self, dlg, image_paths):
+        """把带引号的多路径写入 Windows 文件选择框并回车；失败返回 False。"""
+        try:
+            import ctypes
+            import pyautogui
+            import pyperclip
+            ctypes.windll.user32.SetForegroundWindow(dlg)
+            time.sleep(0.35)
+            pyautogui.hotkey("alt", "n")
+            time.sleep(0.25)
+            try:
+                pyautogui.hotkey("ctrl", "a")
+                time.sleep(0.08)
+            except Exception:
+                pass
+            pyperclip.copy(self._moment_format_dialog_paths(image_paths))
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.35)
+            pyautogui.press("enter")
+            return True
+        except Exception as exc:
+            wxlog.warning("朋友圈配图：输入文件路径失败: %s", exc)
+            return False
+
+    def _moment_editor_image_count(self, edh):
+        """读取编辑窗里已加载的图片格数量；读取失败返回 -1。"""
+        try:
+            import uiautomation as auto
+            root = auto.ControlFromHandle(edh)
+            if root is None:
+                return -1
+        except Exception:
+            return -1
+        count = 0
+        visited = 0
+        stack = [root]
+        while stack and visited < 1200:
+            ctrl = stack.pop()
+            visited += 1
+            try:
+                if (ctrl.ControlTypeName == "ListItemControl"
+                        and (ctrl.ClassName or "") == "mmui::PublishImageGridCell"):
+                    count += 1
+                children = ctrl.GetChildren() or []
+            except Exception:
+                children = []
+            for child in children:
+                stack.append(child)
+        return count
+
+    def _moment_wait_editor_images(self, edh, expected, timeout=12.0):
+        deadline = time.time() + timeout
+        last = -1
+        while time.time() < deadline:
+            last = self._moment_editor_image_count(edh)
+            if last >= expected:
+                return last
+            time.sleep(0.3)
+        return last
+
+    def _moment_add_image_in_editor(self, edh, image_path, expected_count):
+        """点击编辑窗「添加图片」格，通过文件框追加一张图；等待图片格增加。"""
+        root, cell = self._moment_control(edh, "ListItemControl", "添加图片", timeout=4.0)
+        if cell is None:
+            wxlog.warning("朋友圈多图：未找到「添加图片」按钮")
+            return False
+        try:
+            import pyautogui
+            rc = cell.BoundingRectangle
+            pyautogui.click((rc.left + rc.right) // 2, (rc.top + rc.bottom) // 2)
+        except Exception as exc:
+            wxlog.warning("朋友圈多图：点击「添加图片」失败: %s", exc)
+            return False
+        dlg = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            dlg = self._moment_find_file_dialog()
+            if dlg:
+                break
+            time.sleep(0.25)
+        if not dlg:
+            wxlog.warning("朋友圈多图：追加图片时未出现文件选择框")
+            return False
+        if not self._moment_paste_paths_into_dialog(dlg, [image_path]):
+            self._moment_cleanup_file_dialog()
+            return False
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if not self._moment_find_file_dialog():
+                break
+            time.sleep(0.25)
+        if self._moment_find_file_dialog():
+            wxlog.warning("朋友圈多图：追加图片的文件选择框未关闭")
+            self._moment_cleanup_file_dialog()
+            return False
+        count = self._moment_wait_editor_images(edh, expected_count + 1, timeout=12.0)
+        if count < 0:
+            # UIA 无法读取数量时，用短暂等待作为降级（无法精确统计）
+            time.sleep(1.5)
+            return True
+        return count >= expected_count + 1
+
+    def _moment_add_images_sequence(self, edh, image_paths, start_count):
+        """从 start_count 开始逐张追加剩余图片，返回最终图片数。"""
+        count = start_count
+        if count < 0:
+            return count
+        for index, path in enumerate(image_paths):
+            if index < count:
+                continue
+            if count >= 9:
+                break
+            if not self._moment_add_image_in_editor(edh, path, count):
+                wxlog.warning("朋友圈多图：追加第 %d 张图片失败，保留已加载的 %d 张", index + 1, count)
+                break
+            new_count = self._moment_editor_image_count(edh)
+            if new_count >= 0:
+                count = new_count
+            else:
+                count += 1
+        return count
+
+    def _moment_editor_after_multi_paste(self, image_paths):
+        """多路径粘贴后等待编辑窗出现，并按实际图片格数决定后续。"""
+        deadline = time.time() + 12.0
+        edh = ed = None
+        while time.time() < deadline:
+            edh, ed = self._moment_find_editor()
+            if ed is not None:
+                break
+            time.sleep(0.25)
+        if ed is None:
+            return None, None, 0
+        time.sleep(0.8)  # 给多张缩略图一点加载时间
+        count = self._moment_wait_editor_images(edh, 1, timeout=8.0)
+        if count < 0:
+            # 无法读取时按“全部成功”处理，保持旧行为（不拖慢正常路径）
+            return edh, ed, len(image_paths)
+        if count < len(image_paths):
+            # 文件名栏长度限制/系统只接受了部分路径：用「添加图片」逐张补足
+            wxlog.info("朋友圈多图：多路径粘贴仅加载 %d/%d 张，改用逐张追加", count, len(image_paths))
+            count = self._moment_add_images_sequence(edh, image_paths, count)
+        return edh, ed, count
+
+    def _moment_select_images(self, image_paths):
+        """短按发表 → 文件对话框粘贴多路径 → 打开；返回 (edh, ed, used_count)。
+
+        Windows 文件对话框支持 ``"C:\\a.png" "C:\\b.png"`` 形式的多选，但文件名栏
+        对路径总长度有限制（实测 3 个长路径会只加载前 2 个）。因此粘贴后会读取编辑
+        窗里的 ``mmui::PublishImageGridCell`` 数量；不足时用「添加图片」逐张补足。
+        多路径粘贴完全失败时会再尝试单张选图进入编辑窗并逐张追加；仍失败则清理
+        文件框/草稿并返回 (None, None, 0)，由调用方回退纯文字。
+        """
+        paths = [str(path) for path in (image_paths or []) if str(path or "").strip()]
+        if not paths:
+            return None, None, 0
+        if len(paths) == 1:
+            edh, ed = self._moment_select_image(paths[0])
+            return edh, ed, (1 if ed is not None else 0)
+
+        # 1) 先尝试多路径一次选中
+        used_count = 0
+        edh = ed = None
+        if self._moment_click_main_publish(long_press=False):
+            dlg = None
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                dlg = self._moment_find_file_dialog()
+                if dlg:
+                    break
+                time.sleep(0.25)
+            if dlg and self._moment_paste_paths_into_dialog(dlg, paths):
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    if not self._moment_find_file_dialog():
+                        break
+                    time.sleep(0.25)
+                if not self._moment_find_file_dialog():
+                    edh, ed, used_count = self._moment_editor_after_multi_paste(paths)
+                else:
+                    wxlog.warning("朋友圈多图：多路径粘贴后文件选择框未关闭，清理后改单张逐次添加")
+                    self._moment_cleanup_file_dialog()
+            else:
+                self._moment_cleanup_file_dialog()
+        else:
+            wxlog.warning("朋友圈多图：未能点击「发表」按钮")
+            self._moment_cleanup_file_dialog()
+
+        if ed is not None and used_count >= len(paths):
+            return edh, ed, used_count
+
+        # 2) 多路径完全失败 / 未进入编辑窗：清理半成品，用单张选图进入编辑窗再逐张追加
+        if ed is None:
+            wxlog.warning("朋友圈多图：多路径选择未打开编辑窗，尝试单张进入后逐张添加")
+            self._moment_cleanup_file_dialog()
+            stray_h, stray_ed = self._moment_find_editor()
+            if stray_ed is not None:
+                self._moment_discard_editor(stray_h)
+            edh, ed = self._moment_select_image(paths[0])
+            if ed is None:
+                self._moment_cleanup_file_dialog()
+                return None, None, 0
+            time.sleep(0.8)
+            count = self._moment_editor_image_count(edh)
+            if count < 0:
+                count = 1
+            count = self._moment_add_images_sequence(edh, paths, count)
+            return edh, ed, count
+
+        # 3) 编辑窗已打开，但多路径只加载了部分图片：逐张补足
+        if used_count < len(paths):
+            used_count = self._moment_add_images_sequence(edh, paths, used_count)
+        return edh, ed, used_count
+
     def _moment_paste_text(self, edh, text):
         """点击编辑框粘贴文本并回读校验；返回 (ok, message)。"""
         import pyautogui
@@ -2111,6 +2401,20 @@ class WeChat(_BaseWeChat):
         if "公开" in texts:
             return "公开"
         return ""
+
+    def _moment_scroll_editor_down(self, edh, clicks=-6):
+        """向下滚朋友圈编辑窗（多图时「谁可以看」等控件可能被推出可视区）。"""
+        try:
+            import pyautogui
+            import win32gui
+            l, t, r, b = win32gui.GetWindowRect(edh)
+            pyautogui.moveTo((l + r) // 2, (t + b) // 2)
+            pyautogui.scroll(clicks)
+            time.sleep(0.45)
+            return True
+        except Exception as exc:
+            wxlog.debug("滚动朋友圈编辑窗失败（忽略）: %s", exc)
+            return False
 
     def _moment_set_privacy(self, edh, ui_label):
         """设置可见范围；ui_label 为 '公开' 或 '私密'。返回 (ok, message)。"""
@@ -2262,19 +2566,26 @@ class WeChat(_BaseWeChat):
                 return False
             time.sleep(0.7)
 
-    def PublishMoment(self, text, image_path=None, privacy="公开", dry_run=False):
-        """发布一条微信朋友圈（4.6.0）。
+    def PublishMoment(self, text, image_path=None, privacy="公开", dry_run=False, image_paths=None):
+        """发布一条微信朋友圈（4.8.0，支持 1..9 张图九宫格）。
 
-        实现：把微信置前 → 进入朋友圈 → 长按「发表」打开纯文字编辑窗（或短按
-        选图片）→ 粘贴正文回读 → 设置可见范围 → 点击「发表」→ 等编辑窗关闭。
+        实现：把微信置前 → 进入朋友圈 → 短按「发表」选图（多图时在文件选择框
+        文件名栏粘贴 ``"路径1" "路径2"``）/长按「发表」打开纯文字编辑窗 → 粘贴正文
+        回读 → 设置可见范围 → 点击「发表」→ 等编辑窗关闭。
         仅支持微信最新版后端（wechatauto）；失败时返回 data['retryable']：
         False 表示已经点过「发表」/结果不确定，调用方不得重试以免重复发帖。
 
         Args:
             text: 朋友圈正文（1..1500 字；超长截断）
-            image_path: 可选本地图片路径；失败时回退纯文字
+            image_path: 可选单张本地图片路径（4.6.0 兼容参数）
             privacy: '公开' / '仅自己可见'（也接受 '私密'/'public'/'private'）
             dry_run: True 时只编辑并校验后丢弃草稿，不点击发表（测试用）
+            image_paths: 可选多图列表（1..9 张，list/tuple/路径字符串）；与
+                image_path 同时给出时合并去重；不存在/非文件被忽略；超过 9 张截断。
+                全部无效/多图选择失败时回退纯文字（与旧配图失败逻辑一致）。
+
+        data 新增：``images``（实际请求的有效路径列表）、``image_count``（请求数量）、
+        ``images_used``（实际随编辑器加载的张数）；``image_used`` 仍为 bool 兼容。
         """
         import win32gui
         clean = str(text or "").strip()
@@ -2286,16 +2597,15 @@ class WeChat(_BaseWeChat):
         private = p in ("仅自己可见", "私密", "private", "私密动态", "self")
         ui_label = "私密" if private else "公开"
         display_label = "仅自己可见" if private else "公开"
-        image = str(image_path or "").strip()
-        if image and not os.path.isfile(image):
-            wxlog.warning("朋友圈配图不存在，改发纯文字: %s", image)
-            image = ""
-        image = os.path.abspath(image) if image else ""
+        images = self._moment_normalize_images(image_path, image_paths)
+        image = images[0] if images else ""
         data = {"content": clean, "privacy": display_label, "image_path": image,
+                "images": list(images), "image_count": len(images), "images_used": 0,
                 "image_used": False, "dry_run": bool(dry_run), "retryable": True}
         followed = False
         final_clicked = False
         edh = None
+        used_count = 0
         try:
             with LockManager.acquire():
                 # 已有正在编辑的朋友圈窗口：绝不覆盖/丢弃用户自己的草稿
@@ -2325,46 +2635,61 @@ class WeChat(_BaseWeChat):
                         data={"retryable": True, **data})
                 import time as _time
                 before_ts = _time.time()
-                used_image = False
-                if image:
-                    edh, ed = self._moment_select_image(image)
+                used_count = 0
+                images_selected = False
+                if images:
+                    # 仅先选前 3 张：3 张以内「谁可以看」仍在可视区，方便先设隐私；
+                    # 超过 3 张的剩余图片在设置可见范围后逐张追加（多图文件名栏有长度限制）。
+                    edh, ed, used_count = self._moment_select_images(images[:3])
                     if ed is not None:
-                        used_image = True
-                        data["image_used"] = True
+                        images_selected = True
+                        data["images_used"] = int(used_count)
+                        data["image_used"] = bool(used_count)
                     else:
-                        wxlog.warning("朋友圈配图添加失败，尝试改发纯文字")
+                        wxlog.warning(
+                            "朋友圈配图添加失败（请求 %d 张），尝试改发纯文字", len(images)
+                        )
                         # 若半途出现编辑窗但配图未成功，先丢弃再走纯文字
                         stray_h, stray_ed = self._moment_find_editor()
                         if stray_ed is not None:
                             self._moment_discard_editor(stray_h)
                         # 清掉可能残留的选择文件框
-                        dlg = self._moment_find_file_dialog()
-                        if dlg:
-                            try:
-                                import pyautogui
-                                import ctypes
-                                ctypes.windll.user32.SetForegroundWindow(dlg)
-                                pyautogui.press("esc")
-                                time.sleep(0.4)
-                            except Exception:
-                                pass
+                        self._moment_cleanup_file_dialog()
                         edh, ed = self._moment_open_text_editor()
+                        used_count = 0
                 else:
                     edh, ed = self._moment_open_text_editor()
+                    used_count = 0
+                data["images_used"] = int(used_count)
+                data["image_used"] = bool(used_count)
                 if ed is None:
                     return WxResponse.failure(
-                        "未能打开朋友圈编辑窗口" + ("（配图/选图失败）" if image else ""),
+                        "未能打开朋友圈编辑窗口" + ("（配图/选图失败）" if images else ""),
                         data={"retryable": True, **data})
                 # 粘贴正文
                 ok, reason = self._moment_paste_text(edh, clean)
                 if not ok:
                     self._moment_discard_editor(edh)
                     return WxResponse.failure(f"朋友圈正文写入失败：{reason}", data={"retryable": True, **data})
-                # 设置可见范围
+                # 设置可见范围（此时最多 3 张图，「谁可以看」在可视区）
+                if used_count >= 4:
+                    self._moment_scroll_editor_down(edh)
                 ok, reason = self._moment_set_privacy(edh, ui_label)
                 if not ok:
                     self._moment_discard_editor(edh)
                     return WxResponse.failure(f"朋友圈可见范围设置失败：{reason}", data={"retryable": True, **data})
+                # 9 宫格：隐私设置完成后，逐张追加第 4..9 张（多路径文件名栏有长度限制）
+                if images_selected and len(images) > used_count:
+                    used_count = self._moment_add_images_sequence(edh, images, used_count)
+                    data["images_used"] = int(used_count)
+                    data["image_used"] = bool(used_count)
+                    if used_count < len(images):
+                        wxlog.warning(
+                            "朋友圈多图：最终只加载 %d/%d 张（其余追加失败），继续使用已加载图片",
+                            used_count, len(images),
+                        )
+                    else:
+                        wxlog.info("朋友圈多图：已加载全部 %d 张图片", used_count)
                 # 再读一遍正文，确保还在
                 try:
                     _r, e = self._moment_control(edh, "EditControl", None, timeout=1.2)
@@ -2376,7 +2701,13 @@ class WeChat(_BaseWeChat):
                     pass
                 if dry_run:
                     discarded = self._moment_discard_editor(edh)
-                    data.update({"dry_run": True, "discarded": discarded, "retryable": True})
+                    data.update({
+                        "dry_run": True,
+                        "discarded": discarded,
+                        "images_used": int(used_count),
+                        "image_used": bool(used_count),
+                        "retryable": True,
+                    })
                     return WxResponse.success("朋友圈编辑校验通过（dry run，未发布）", data=data)
                 # 点击发表：只点一次
                 root, pub = self._moment_control(edh, "ButtonControl", "发表", timeout=1.5)
@@ -2403,16 +2734,27 @@ class WeChat(_BaseWeChat):
                         self._moment_discard_editor(edh)
                     except Exception:
                         pass
-                    data.update({"retryable": False, "image_used": used_image})
+                    data.update({
+                        "retryable": False,
+                        "image_used": bool(used_count),
+                        "images_used": int(used_count),
+                    })
                     return WxResponse.failure(
                         "已点击发表但结果未确认，为避免重复发布不再自动重试",
                         data=data)
                 confirmed = False
                 if not private:
                     confirmed = self._moment_post_db_confirmed(clean, None, before_ts, timeout=6.0)
-                data.update({"image_used": used_image, "db_confirmed": confirmed, "retryable": True})
-                wxlog.info("朋友圈发布完成：范围=%s，配图=%s，正文长度=%d，数据库确认=%s",
-                           display_label, bool(used_image), len(clean), confirmed)
+                data.update({
+                    "image_used": bool(used_count),
+                    "images_used": int(used_count),
+                    "db_confirmed": confirmed,
+                    "retryable": True,
+                })
+                wxlog.info(
+                    "朋友圈发布完成：范围=%s，配图=%d 张，正文长度=%d，数据库确认=%s",
+                    display_label, int(used_count), len(clean), confirmed,
+                )
                 return WxResponse.success("朋友圈已发布", data=data)
         except Exception as exc:
             wxlog.warning("PublishMoment 异常: %s", exc)
