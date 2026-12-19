@@ -806,6 +806,9 @@ def build_brain_update_messages(brain: Mapping[str, Any] | None = None,
         "2. 保留正在进行的计划、约定、承诺、没做完的事，以及对方近况和角色当前心思；\n"
         "3. 不要记录密码、验证码、API Key、银行卡、身份证等敏感信息；\n"
         "4. 每条尽量短（每条不超过 40 字），最多 5 条 topics/plans/open_loops，promises 最多 3 条；\n"
+        "6. 不要把角色自己在对话/主动消息里说的“已发/已完成/已发出九宫格/朋友圈/照片”直接当成事实；"
+        "只有对方明确确认收到/看到，或确有真实执行成功记录（active_action/last_action=done），才写成已完成；"
+        "否则保留为计划/未完成，并写明“还没发/未完成”。\n"
         "5. 只输出一个 JSON 对象，不要 Markdown/解释。格式：\n"
         '{"topics":[""],"plans":[""],"promises":[""],"open_loops":[""],"user_state":"",'
         '"bot_state":"","current_focus":"","relationship":"",'

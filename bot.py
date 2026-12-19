@@ -4504,7 +4504,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     """4.6.1: 处理“发我自拍/照片/风景照/九宫格”请求。
 
     与普通画图不同：这是明确的“要她的照片”，不再交给 AI 自由发挥（模型会入戏拒绝/拖延），
-    而是按数量生成：自拍用固定外貌（与之前发给对方 的照片一致）+ 多种场景；风景用预设生活化场景；
+    而是按数量生成：自拍用固定外貌（与之前发给 2 的照片一致）+ 多种场景；风景用预设生活化场景；
     最多 9 张；先发一句自然回应，再逐张生成发送，最后统一说明并写入一轮上下文。
     """
     started = time.time() if started is None else started
@@ -7928,6 +7928,10 @@ def _build_proactive_message(formatted_now, auto_message_text, user_id=None):
     summary = _life_current_summary()
     if summary:
         content += f"\n（你此刻的生活状态（只作背景，不要每条都复述）：{summary}。）"
+    content += (
+        "\n（重要：只按真实发生的事开口。没有实际发布九宫格/朋友圈、没有实际发送照片时，"
+        "绝对不要声称“已经发了/已经发出/发过了”；没做就自然地说还没弄、问对方，或换话题，不要编造已完成的行为。）"
+    )
     return content
 
 
