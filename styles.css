@@ -358,6 +358,8 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .support-copy .tag { display: inline-block; margin: 0 0 10px; }
 .support-copy h3 { font-size: 1.3rem; letter-spacing: -0.02em; margin-bottom: 8px; }
 .support-copy p { color: var(--muted); font-size: 0.86rem; line-height: 1.75; margin-bottom: 13px; }
+.support-color-note { background: var(--paper-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 0.78rem !important; line-height: 1.65 !important; color: var(--muted) !important; }
+.support-color-note strong { color: var(--ink); }
 .support-note { display: flex; align-items: flex-start; gap: 8px; font-size: 0.78rem; color: var(--muted); margin-top: 16px; }
 .support-note .icon { color: var(--accent-dark); margin-top: 2px; }
 
