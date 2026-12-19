@@ -1,6 +1,6 @@
 ; WeChatBot Desktop installer (Inno Setup 7)
 ; Build with tools\build.ps1 or:
-;   "%USERPROFILE%\AppData\Local\Programs\Inno Setup 7\ISCC.exe" installer.iss
+;   "C:\Users\Administrator\AppData\Local\Programs\Inno Setup 7\ISCC.exe" installer.iss
 
 #define MyAppName "WeChatBot"
 #define MyAppVersion "4.8.1"
@@ -54,25 +54,25 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: checkedonce
 
 [Files]
-Source: "dist\WeChatBot.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE_COMPLIANCE.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "DEPENDENCIES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "使用说明.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "readme.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "docs\LATEST_WECHAT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\AUTO_MOMENTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\LIFE_AND_MEMORY.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\AUTO_FRIEND_ACCEPT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\PHOTO_REQUESTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\AUTO_UPDATE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "docs\GLOBAL_BRAIN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "dist\WeChatBot.exe"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "LICENSE_COMPLIANCE.md"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "DEPENDENCIES.txt"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "使用说明.md"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "readme.md"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "docs\LATEST_WECHAT.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\AUTO_MOMENTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\LIFE_AND_MEMORY.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\AUTO_FRIEND_ACCEPT.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\PHOTO_REQUESTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\AUTO_UPDATE.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\GLOBAL_BRAIN.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
 ; GPL-3.0 source for the modified wxbot.py compatibility layer.
-Source: "wxbot.py"; DestDir: "{app}\source"; Flags: ignoreversion
-Source: "assets\banner.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "assets\wechat-support-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion
-Source: "assets\wechat-contact-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "wxbot.py"; DestDir: "{app}\source"; Flags: ignoreversion overwritereadonly
+Source: "assets\banner.png"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "assets\wechat-support-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion overwritereadonly
+Source: "assets\wechat-contact-qr.jpg"; DestDir: "{app}\assets"; Flags: ignoreversion overwritereadonly
 
 [Icons]
 Name: "{autoprograms}\WeChatBot"; Filename: "{app}\WeChatBot.exe"; WorkingDir: "{app}"; Comment: "WeChatBot 微信聊天机器人"
