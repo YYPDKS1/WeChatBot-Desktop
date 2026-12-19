@@ -1,8 +1,8 @@
 ﻿# UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(4, 8, 0, 0),
-    prodvers=(4, 8, 0, 0),
+    filevers=(4, 8, 1, 0),
+    prodvers=(4, 8, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'WeChatBot'),
           StringStruct('FileDescription', 'WeChatBot 微信聊天机器人桌面版'),
-          StringStruct('FileVersion', '4.8.0.0'),
+          StringStruct('FileVersion', '4.8.1.0'),
           StringStruct('InternalName', 'WeChatBot'),
           StringStruct('LegalCopyright', 'GPL-3.0-or-later · based on KouriChat / WeChatBot_WXAUTO_SE'),
           StringStruct('OriginalFilename', 'WeChatBot.exe'),
           StringStruct('ProductName', 'WeChatBot'),
-          StringStruct('ProductVersion', '4.8.0'),
+          StringStruct('ProductVersion', '4.8.1'),
           StringStruct('Comments', 'Native desktop WeChat chatbot with a monochrome ChatGPT-style UI')
         ]
       )

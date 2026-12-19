@@ -7,7 +7,7 @@
 
 ![WeChatBot](assets/banner.png)
 
-![界面预览](screenshots/overview.png)
+![界面预览](release/screenshots/overview.png)
 
 ## 亮点
 
@@ -15,8 +15,9 @@
 - **ChatGPT 风格布局**：左侧工作区与最近对话、右侧沉浸式对话页；既可以在本机「测试对话」里试聊角色（不发送到微信），也可以查看真实微信会话上下文。
 - **私聊 / 群聊分开**：侧栏分为「测试对话 / 微信私聊 / 微信群聊」，聊天页标出会话类型并显示群成员昵称；Bot 依据群成员元数据识别群聊，群聊严格走 @ / 关键词触发，也可在「监听与用户」手动指定类型。
 - **全部由 DeepSeek 官方 API 驱动**：对话、测试对话、表情/图片理解、联网搜索、网页阅读、情绪判断、提醒解析、记忆总结、提示词生成、角色论坛与 NPC 全部使用 DeepSeek 官方接口；只需填写一次 DeepSeek API Key（`deepseek-flash`，可选 `deepseek-v4-pro`）。图片理解使用 DeepSeek Flash 原生图像输入，联网搜索与网页阅读使用 `deepseek_web_search` / `deepseek_read_url` 服务端工具。
-- **支持最新版微信（4.2.x）**：4.5.0 起自动选择微信控制后端——旧版 4.1.2.x 继续用 `wxautox4_wechatbot`，**4.1.12+ / 最新 4.2.x 自动切换到 `wechatauto-replica`**（本地数据库轮询监听 + UIA/坐标-OCR 发送，无需降级微信）；已在微信 **4.2.1.56** 实测启动、监听、收发文本/图片、表情截图/识别、朋友圈发布、`/画图` 图片发送链路与安装版 Bot 启动。详见 [最新版微信兼容说明](docs/LATEST_WECHAT.md)。
+- **支持最新版微信（4.2.x）**：4.5.0 起自动选择微信控制后端——旧版 4.1.2.x 继续用 `wxautox4_wechatbot`，**4.1.12+ / 最新 4.2.x 自动切换到 `wechatauto-replica`**（本地数据库轮询监听 + UIA/坐标-OCR 发送，无需降级微信）；本机已在微信 **4.2.1.56** 实测启动、监听、收发文本/图片、表情截图/识别、朋友圈发布、`/画图` 图片发送链路与安装版 Bot 启动。详见 [最新版微信兼容说明](docs/LATEST_WECHAT.md)。
 - **4.5.1 发送稳定性修复**：修复最新版微信下 UIA 回车异常导致文本消息“显示失败但实际已发出/重复发送”的问题——改为 UIA 打开/粘贴 + WinInput 回车 + 输入框清空/数据库回读确认；无法确认时禁止上层自动重试，避免重复消息。同时把 `uiautomation` 的原生 DLL 和其依赖的 `numpy` 打进安装包，修复冻结版 UIA 不可用、只能降级 OCR 导致发送很慢/失败的问题。
+- **4.8.1 二维码恢复彩色**：官网与「关于」页的微信收款码（支持开发者）和加好友码均改为彩色显示，不再做黑白处理；收款码使用微信支付原始绿色卡片，加好友码恢复了彩色头像与微信绿色图标。其余网站/应用界面仍保持黑白 ChatGPT 风格。
 - **4.8.0 全局大脑与对话行动**：Bot 现在有一份跨聊天的实时“共同经历”（最近对话、计划、未完成约定、正在进行的行动），会真正听懂“发朋友圈 / 发九宫格 / 快发一个 / 你去发朋友圈”：直接复用已有自拍/风景发九宫格朋友圈；长耗时拍照可被“不用发给我 / 别发了 / 你去发朋友圈”在数秒内叫停或改道；“发九宫格给我”仍按发照片处理。清理了“不愿用 AI 生成自拍”等过时记忆冲突，并加入更自然的行为准则与主动消息续聊。详见 [全局大脑](docs/GLOBAL_BRAIN.md)。
 - **4.7.0 自动检测更新**：启动时及后台定时检查 GitHub Releases；发现新版本时弹窗展示版本/更新说明，可打开下载页、查看发布页、忽略此版本（可在「关于」取消忽略）。只提示，不自动下载或静默安装。详见 [自动检测更新](docs/AUTO_UPDATE.md)。
 - **4.6.2 支持开发者 / 联系开发者**：关于页新增微信二维码卡片（自愿支持 / 添加开发者微信）；README 与使用说明同步；项目主页指向本项目 GitHub 仓库。
@@ -35,20 +36,17 @@
 
 ## 安装
 
-从 **GitHub Releases** 下载安装包（如果已有发布），或按下方「开发」步骤从源码构建：
+直接运行发布目录里的安装包：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\build.ps1
-# 构建产物：release\WeChatBot_Setup_4.8.0.exe
+```
+release\WeChatBot_Setup_4.8.1.exe
 ```
 
-安装包默认安装到 `%LOCALAPPDATA%\Programs\WeChatBot`（无需管理员权限）。首次启动会把构建时生成的数据快照复制到 `%LOCALAPPDATA%\WeChatBot`，之后升级不覆盖数据。
+默认安装到 `%LOCALAPPDATA%\Programs\WeChatBot`（无需管理员权限）。首次启动会把安装包内附带的数据快照复制到 `%LOCALAPPDATA%\WeChatBot`，之后升级不覆盖数据。
 
 运行前提：Windows 10/11 x64，微信电脑版 **4.2.x（最新版）或 4.1.12+** 已登录（旧版 4.1.2.x 仍兼容）；在「设置 → 模型」中填写你的 DeepSeek 官方 API Key（其余模型卡片留空即共用）。
 
 完整操作说明见 [使用说明.md](使用说明.md)。
-
-> **关于本仓库**：这是脱敏后的公开源码快照，**不包含**真实微信账号/联系人名单、聊天记录、核心/临时记忆、API Key、安装包、构建产物或旧版 Web 配置器归档。`config.py`、`prompts/` 是示例配置与示例角色；首次运行前请按需修改。运行测试/构建时由 `tools/prepare_defaults.py` 把当前项目目录的数据快照打进安装包，请勿把含个人数据的安装包公开分享。
 
 ## 开发
 
@@ -66,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 构建产物：
 
 - `dist\WeChatBot.exe`：单文件桌面应用（含全部依赖与数据快照）。
-- `release\WeChatBot_Setup_4.8.0.exe`：安装包（Inno Setup 7）。
+- `release\WeChatBot_Setup_4.8.1.exe`：安装包（Inno Setup 7）。
 
 开发模式下数据仍沿用项目目录（`config.py`、`prompts/`、`CoreMemory/` 等）；打包运行时数据位于 `%LOCALAPPDATA%\WeChatBot`。可用环境变量 `WECHATBOT_DATA_DIR` 指定其他数据目录，`WECHATBOT_PORTABLE=1` 或可执行文件旁放置 `portable.flag` 启用便携模式（数据放在可执行文件同级的 `data/`）。
 
@@ -82,7 +80,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `bot.py` | 微信机器人运行逻辑（桌面端以子进程方式托管）；自动选择最新/旧版微信后端 |
 | `wxbot.py` | 最新版微信兼容层（改编自 fanyuantaier/wechatbot-new，GPL-3.0）；基于 wechatauto-replica 做数据库监听与 UIA/OCR 发送 |
 | `assets/` | 图标、安装包美术、内置 SVG 图标 |
-| `defaults/` | 首次启动时复制的数据快照（构建时由 `tools/prepare_defaults.py` 生成，不随仓库提交） |
+| `defaults/` | 首次启动时复制的数据快照（由 `tools/prepare_defaults.py` 生成） |
 | `tools/` | 构建、图标与默认数据脚本 |
 | `tests/` | 后端单元测试（论坛/NPC、DeepSeek 配置与 API、工作区安全与 Agent、本地图像生成/ComfyUI mock、最新微信后端兼容、本地 DeepSeek mock server） |
 | `docs/LATEST_WECHAT.md` | 最新版微信（4.2.x）兼容说明：后端自动选择、实测、数据/权限、排查 |
@@ -92,22 +90,10 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/LIFE_AND_MEMORY.md` | 活人感：生活模拟、跨聊天全局记忆的字段与数据文件 |
 | `docs/AUTO_FRIEND_ACCEPT.md` | 自动通过好友申请：字段、风险提示、实现与限制 |
 | `docs/PHOTO_REQUESTS.md` | 4.6.1 自拍/照片/风景照/九宫格请求：原因、识别规则、外观一致、实际发送与限制 |
-| `docs/` | 功能与开发文档（微信兼容、自动朋友圈、活人感/全局记忆、好友申请、照片请求、本地图像生成、论坛后端等） |
+| `docs/` | 开发文档（Bot 修复清单、论坛后端接口说明、各版本验证记录） |
+| `legacy/` | 旧版 Web 配置器与批处理脚本归档（`templates/`、`Run.bat`、旧更新器、依赖 wheel 等），新版 App 不再使用 |
 | `config_editor.py`、`diagnostic_standalone/` | 旧版 Web 配置器与诊断工具；其中 `config_editor.py` 与诊断脚本同时是 `wxautox4_wechatbot` 授权校验所需的项目标记文件，保留在根目录 |
-| `website/` | 公开官网静态页（GitHub Pages，源文件；发布到 `gh-pages` 分支） |
-| `screenshots/` | 界面截图（与源码同仓库，供 README 展示）；`release/`、`build/`、`dist/` 为构建产物，不随仓库提交 |
-
-## 界面截图
-
-| 自动发朋友圈 | 活人感与全局记忆 |
-| --- | --- |
-| ![自动发朋友圈](screenshots/settings_auto_moments.png) | ![活人感与全局记忆](screenshots/settings_life_memory.png) |
-
-| 自动通过好友申请 | 本地 ComfyUI 图像生成 |
-| --- | --- |
-| ![自动通过好友申请](screenshots/settings_friend_accept.png) | ![本地 ComfyUI](screenshots/settings_imagegen.png) |
-
-更多截图见 `screenshots/`；功能总览见 `screenshots/overview.png`。
+| `release/WeChatBot_Setup_4.8.1.exe` | 最终安装包；`release/screenshots/` 为界面截图，`release/使用说明.md` 为使用手册 |
 
 ## 支持开发者 / 联系开发者
 
@@ -122,6 +108,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 - 支持完全自愿，不影响任何功能，也不代表购买服务或商业合作。
 - 联系请说明来意（Bug 反馈 / 使用交流 / 合作等）。
 - 开发者不会通过此渠道索要账号密码、验证码或 API Key。
+- 4.8.1 起两个二维码均为**彩色**显示（收款码为微信支付绿色原图；加好友码恢复彩色头像和微信绿色图标），不再做黑白处理。
 
 ## 许可与致谢
 
