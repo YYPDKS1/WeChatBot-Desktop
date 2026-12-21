@@ -1,9 +1,9 @@
 ; WeChatBot Desktop installer (Inno Setup 7)
 ; Build with tools\build.ps1 or:
-;   "C:\Users\Administrator\AppData\Local\Programs\Inno Setup 7\ISCC.exe" installer.iss
+;   "C:\Program Files\Inno Setup 7\ISCC.exe" installer.iss
 
 #define MyAppName "WeChatBot"
-#define MyAppVersion "4.8.1"
+#define MyAppVersion "4.9.0"
 #define MyAppPublisher "WeChatBot"
 #define MyAppURL "https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE"
 #define MyAppExeName "WeChatBot.exe"
@@ -24,7 +24,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=release
-OutputBaseFilename=WeChatBot_Setup_4.8.1
+OutputBaseFilename=WeChatBot_Setup_4.9.0
 SetupIconFile=assets\app.ico
 UninstallDisplayIcon={app}\WeChatBot.exe
 UninstallDisplayName=WeChatBot 微信聊天机器人
@@ -40,12 +40,12 @@ CloseApplications=yes
 RestartApplications=no
 AppMutex=WeChatBotDesktopMutex
 SetupLogging=yes
-VersionInfoVersion=4.8.1.0
+VersionInfoVersion=4.9.0.0
 VersionInfoCompany=WeChatBot
 VersionInfoDescription=WeChatBot 微信聊天机器人桌面版 安装程序
 VersionInfoProductName=WeChatBot
-VersionInfoProductVersion=4.8.1
-VersionInfoTextVersion=4.8.1
+VersionInfoProductVersion=4.9.0
+VersionInfoTextVersion=4.9.0
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -68,6 +68,7 @@ Source: "docs\AUTO_FRIEND_ACCEPT.md"; DestDir: "{app}\docs"; Flags: ignoreversio
 Source: "docs\PHOTO_REQUESTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
 Source: "docs\AUTO_UPDATE.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
 Source: "docs\GLOBAL_BRAIN.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
+Source: "docs\VOICE.md"; DestDir: "{app}\docs"; Flags: ignoreversion overwritereadonly
 ; GPL-3.0 source for the modified wxbot.py compatibility layer.
 Source: "wxbot.py"; DestDir: "{app}\source"; Flags: ignoreversion overwritereadonly
 Source: "assets\banner.png"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly

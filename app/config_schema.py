@@ -179,6 +179,18 @@ DEFAULTS: dict[str, Any] = {
     "IMAGE_GEN_AUTO": True,
     "IMAGE_GEN_ENHANCE_PROMPT": True,
     "IMAGE_GEN_TIMEOUT": 600,
+    # Breeze TTS 语音（4.9.0，本地 Breeze TTS + SenseVoice + VB-Cable 虚拟声卡）
+    "ENABLE_VOICE_TTS": True,
+    "BREEZE_SERVER_URL": "http://127.0.0.1:8797",
+    "BREEZE_AUTO_START": True,
+    "BREEZE_VOICE_INSTRUCTION": "一位温柔亲和的年轻女性，声音软糯自然，带一点撒娇的亲昵感，语速自然，口语化生活化。",
+    "BREEZE_CFG_SCALE": 2.5,
+    "VOICE_REPLY_MODE": "收到语音消息时",
+    "VOICE_MAX_SECONDS": 60,
+    "ENABLE_VOICE_ASR": True,
+    "ENABLE_VOICE_CALL_ANSWER": True,
+    "VOICE_CALL_GREETING": "喂？知夏在呢，怎么啦～",
+    "VOICE_CALL_MAX_SECONDS": 300,
     "CONFIG_SCHEMA_VERSION": 3,
 }
 
@@ -365,6 +377,24 @@ GROUPS: tuple[FieldGroup, ...] = (
             Field("ENABLE_REMINDERS", "启用提醒功能", "bool", True, group="reminders"),
             Field("ALLOW_REMINDERS_IN_QUIET_TIME", "安静时段也允许提醒", "bool", True, group="reminders"),
             Field("USE_VOICE_CALL_FOR_REMINDERS", "使用语音通话提醒", "bool", False, group="reminders", hint="仅对私聊生效，且需要微信支持语音通话"),
+        ),
+    ),
+    FieldGroup(
+        id="voice",
+        title="语音（Breeze TTS / 语音消息 / 语音电话）",
+        description="用本地 Breeze TTS 合成语音（24kHz），通过 VB-Audio Virtual Cable 虚拟声卡把声音送入微信的麦克风来发送语音消息、接听语音电话；收到的语音消息用本机 SenseVoice 转写。",
+        fields=(
+            Field("ENABLE_VOICE_TTS", "启用语音功能", "bool", True, group="voice", hint="总开关；关闭后 /语音、语音回复、语音电话都不会合成语音"),
+            Field("VOICE_REPLY_MODE", "自动语音回复", "select", "收到语音消息时", group="voice", options=("关闭", "收到语音消息时", "总是"), hint="收到语音消息时=对方发语音就用语音回；总是=所有回复都用语音消息；关闭=只在 /语音 指令时发语音"),
+            Field("VOICE_MAX_SECONDS", "语音消息最长时长（秒）", "int", 60, group="voice", min=5, max=60, unit="秒", hint="超过会被截断（微信语音消息上限 60 秒）"),
+            Field("BREEZE_SERVER_URL", "Breeze TTS 服务地址", "str", "http://127.0.0.1:8797", group="voice", placeholder="http://127.0.0.1:8797", hint="本地 breeze-server.exe 的监听地址；启动后会先查 /health"),
+            Field("BREEZE_AUTO_START", "自动启动 Breeze 服务", "bool", True, group="voice", hint="服务未运行时自动拉起数据目录 breeze/breeze-server.exe（冷启动约 1-2 分钟）"),
+            Field("BREEZE_VOICE_INSTRUCTION", "音色 / 语气描述", "text", DEFAULTS["BREEZE_VOICE_INSTRUCTION"], group="voice", hint="传给 Breeze TTS 的 instruction，描述说话人语气与风格"),
+            Field("BREEZE_CFG_SCALE", "CFG Scale", "float", 2.5, group="voice", min=0.5, max=5, step=0.1, hint="越大越贴描述、越小越自然；默认 2.5"),
+            Field("ENABLE_VOICE_ASR", "语音转文字（SenseVoice）", "bool", True, group="voice", hint="用本机 SenseVoice 识别收到的语音消息与语音电话里对方说的话"),
+            Field("ENABLE_VOICE_CALL_ANSWER", "自动接听语音电话", "bool", True, group="voice", hint="检测到微信语音来电弹窗后自动点「接听」，播放开场白并进入语音对话（SenseVoice → DeepSeek → Breeze TTS）"),
+            Field("VOICE_CALL_GREETING", "语音电话开场白", "text", "喂？知夏在呢，怎么啦～", group="voice", hint="接通后先说的第一句话"),
+            Field("VOICE_CALL_MAX_SECONDS", "语音电话最长通话（秒）", "int", 300, group="voice", min=30, max=1800, unit="秒", hint="超过后自动挂断"),
         ),
     ),
     FieldGroup(

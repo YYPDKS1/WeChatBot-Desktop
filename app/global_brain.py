@@ -280,7 +280,7 @@ def record_event(text: str, *, kind: str = "event", chat: str = "", privacy: str
 
 # --------------------------------------------------------------------------- message recording
 _PLAN_RE = re.compile(
-    r"(东钱湖|出来玩|出去玩|见面|约好|约了|一起去|来找我|来接我|等我|去.{0,4}(?:湖|公园|商场|吃饭|看电影|逛街|学校|家))"
+    r"(西湖|出来玩|出去玩|见面|约好|约了|一起去|来找我|来接我|等我|去.{0,4}(?:湖|公园|商场|吃饭|看电影|逛街|学校|家))"
 )
 _PHOTO_RE = re.compile(r"(自拍|照片|风景照|九宫格|九图)")
 _PHOTO_ACTION_RE = re.compile(r"(发|拍|来|整).{0,8}" + _PHOTO_RE.pattern)

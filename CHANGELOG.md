@@ -7,6 +7,21 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.9.0 (2026年12月21日)
+- **Breeze TTS 语音功能（语音消息 / 自动接听语音电话）**
+  - 新增 `app/voice.py`：本地 Breeze TTS 服务管理（`/health` 检查 + 按需拉起 `breeze-server.exe`）、`POST /v1/audio/speech` 合成（24kHz s16le PCM）、文本清洗与分句、时长裁剪（默认 ≤60 秒）、WAV 读写。
+  - **发送微信语音消息**：UIA 定位 `ChatInputView` 的「发语音」→ 临时把系统默认麦克风切到 VB-Cable 采集端 `CABLE Output`（IPolicyConfig COM，独立 STA 线程执行）→ sounddevice 把 TTS PCM 播到 `CABLE Input` → 点「发送语音」→ 恢复原默认麦克风；带前台窗口校验/重试、弹窗（未能录制音频）检测、语音条状态校验。
+  - **自动语音回复**：新增 `VOICE_REPLY_MODE`（关闭 / 收到语音消息时 / 总是），`send_reply(..., voice_reply=True)` 优先发语音消息，失败自动回退为文字发送。
+  - **SenseVoice 本机语音识别**（sherpa-onnx）：收到的语音消息在微信未转出文字时用 SenseVoice 兜底转写。
+  - **语音电话接听**：后台线程监听微信来电弹窗 → 点「接听」→ 播放开场白（`VOICE_CALL_GREETING`）→ 扬声器回环（WASAPI loopback）采集对方声音 → VAD 分段 → SenseVoice 识别 → DeepSeek 生成简短口语回复（`_voice_call_reply`）→ Breeze TTS 播报到虚拟麦克风；支持最长通话时长（`VOICE_CALL_MAX_SECONDS`）与挂断。
+  - 新增聊天指令：`/语音 <文字>`（立即合成并发送语音消息）、`/语音回复 开|总是|关`、`/接听电话 开|关`。
+  - 新增设置分组「语音（Breeze TTS / 语音消息 / 语音电话）」：`ENABLE_VOICE_TTS`、`VOICE_REPLY_MODE`、`VOICE_MAX_SECONDS`、`BREEZE_SERVER_URL`、`BREEZE_AUTO_START`、`BREEZE_VOICE_INSTRUCTION`、`BREEZE_CFG_SCALE`、`ENABLE_VOICE_ASR`、`ENABLE_VOICE_CALL_ANSWER`、`VOICE_CALL_GREETING`、`VOICE_CALL_MAX_SECONDS`（`CONFIG_SCHEMA_VERSION` 仍为 3，旧 config.py 自动补默认值）。
+  - 运行资源（不随安装包分发）：VB-Audio Virtual Cable 虚拟声卡；`%LOCALAPPDATA%\WeChatBot\breeze\{breeze-server.exe, models\breeze-tts-2-q8_0.gguf, voices}`；`%LOCALAPPDATA%\WeChatBot\models\sense-voice\{model.int8.onnx, tokens.txt}`。
+  - 打包/依赖：`requirements-desktop.txt` 增加 `numpy`、`sounddevice`、`SoundCard`、`sherpa-onnx`；`WeChatBot.spec` 增加 `app.voice` 及 `sounddevice/soundcard/cffi/sherpa_onnx` 的 collect_all 与元数据；`DEPENDENCIES.txt` 补充语音依赖许可说明。
+  - 新增 `docs/VOICE.md`、`tests/test_voice.py`（47 项，全量 400 项通过）；开发模式（项目根数据目录）找不到 `breeze/`、`models/sense-voice/` 时自动回退到 `%LOCALAPPDATA%\WeChatBot`。
+  - 发送语音附加保护：播放线程实际耗时明显短于音频时长时判失败并取消语音条（避免发出空语音）；点击因前台被抢未执行时写日志。
+  - 同步更新 `readme.md`、`使用说明.md`、`installer.iss`、`tools/version_info.txt`；重新打包 `dist\WeChatBot.exe` 与 `release\WeChatBot_Setup_4.9.0.exe`；版本 4.9.0。
+
 ## v4.8.1 (2026年12月19日)
 - **二维码恢复彩色**：官网「支持与联系」和桌面端「关于」页的收款码、加好友码不再做黑白处理。
   - 收款码（支持开发者）恢复微信支付原始绿色卡片。
@@ -50,7 +65,7 @@
 ## v4.6.1 (2026年12月18日)
 - **修复“要自拍/照片/风景照/九宫格时不肯发”**
   - `app/imagegen.py` 新增照片请求识别：`你的自拍呢`、`发我几张自拍`、`发我几张风景照`、`今天拍的照片记得发给我`、`我要九宫格，六张风景三张自拍`、`看看你长什么样` 等；支持中文数字/“几张”/九宫格计数，单次最多 9 张；不误判过去式提及、评价、看图、发朋友圈打算、`/画图` 命令。
-  - `bot.py` 新增 `_handle_photo_request`：这类请求不再交给普通 AI（避免入戏拒绝/拖延/“再等等”），直接按数量用本地 ComfyUI 生成并逐张发送；自拍沿用之前发给 2 的外观（21 岁、黑色长直发、冷白肤色、米白针织开衫、胶片感）与 6 个场景，风景 6 个预设场景；先回一句、发完汇总并写入一轮上下文。
+  - `bot.py` 新增 `_handle_photo_request`：这类请求不再交给普通 AI（避免入戏拒绝/拖延/“再等等”），直接按数量用本地 ComfyUI 生成并逐张发送；自拍沿用之前发给对方 的外观（21 岁、黑色长直发、冷白肤色、米白针织开衫、胶片感）与 6 个场景，风景 6 个预设场景；先回一句、发完汇总并写入一轮上下文。
   - `AI_IMAGE_HINT` 强化：对方要自拍/照片/风景照/九宫格或让用 AI 生成时不要拒绝；普通 AI 回复仍支持最多 2 个 `[画图]` 标记；`/画图`/普通画图流程不变。
   - 清理全局记忆中“不发自拍/自拍不满意删除/再等等/是AI助手”等冲突事实（自动备份 `global_memory.json.bak_461_*`），照片发出后补记已完成事实。
   - 修复目标是让 Bot 在收到请求时自行生成发送；排查过程中曾直接发送部分图片，用户澄清后已停止，之后不再由人工代发（详见 `docs/RELEASE_4.6.1_VERIFICATION.md`）。

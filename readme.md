@@ -17,6 +17,7 @@
 - **全部由 DeepSeek 官方 API 驱动**：对话、测试对话、表情/图片理解、联网搜索、网页阅读、情绪判断、提醒解析、记忆总结、提示词生成、角色论坛与 NPC 全部使用 DeepSeek 官方接口；只需填写一次 DeepSeek API Key（`deepseek-flash`，可选 `deepseek-v4-pro`）。图片理解使用 DeepSeek Flash 原生图像输入，联网搜索与网页阅读使用 `deepseek_web_search` / `deepseek_read_url` 服务端工具。
 - **支持最新版微信（4.2.x）**：4.5.0 起自动选择微信控制后端——旧版 4.1.2.x 继续用 `wxautox4_wechatbot`，**4.1.12+ / 最新 4.2.x 自动切换到 `wechatauto-replica`**（本地数据库轮询监听 + UIA/坐标-OCR 发送，无需降级微信）；本机已在微信 **4.2.1.56** 实测启动、监听、收发文本/图片、表情截图/识别、朋友圈发布、`/画图` 图片发送链路与安装版 Bot 启动。详见 [最新版微信兼容说明](docs/LATEST_WECHAT.md)。
 - **4.5.1 发送稳定性修复**：修复最新版微信下 UIA 回车异常导致文本消息“显示失败但实际已发出/重复发送”的问题——改为 UIA 打开/粘贴 + WinInput 回车 + 输入框清空/数据库回读确认；无法确认时禁止上层自动重试，避免重复消息。同时把 `uiautomation` 的原生 DLL 和其依赖的 `numpy` 打进安装包，修复冻结版 UIA 不可用、只能降级 OCR 导致发送很慢/失败的问题。
+- **4.9.0 语音功能（Breeze TTS）**：接入本机 Breeze TTS（合成）与 SenseVoice（识别）。微信里发 `/语音 文字` 即可发语音消息；「语音回复模式」设为“收到语音消息时 / 总是”时回复自动发成语音（失败回退文字）；收到的语音消息微信没转出文字时用 SenseVoice 本机识别；后台自动接听语音电话：点接听 → 播开场白 → 扬声器回环听对方说话 → DeepSeek 简短口语回复 → 合成语音经 VB-Cable 注入麦克风对讲。需要本机安装 VB-Audio Virtual Cable 与 Breeze/SenseVoice 资源，详见 [语音功能](docs/VOICE.md)。
 - **4.8.1 二维码恢复彩色**：官网与「关于」页的微信收款码（支持开发者）和加好友码均改为彩色显示，不再做黑白处理；收款码使用微信支付原始绿色卡片，加好友码恢复了彩色头像与微信绿色图标。其余网站/应用界面仍保持黑白 ChatGPT 风格。
 - **4.8.0 全局大脑与对话行动**：Bot 现在有一份跨聊天的实时“共同经历”（最近对话、计划、未完成约定、正在进行的行动），会真正听懂“发朋友圈 / 发九宫格 / 快发一个 / 你去发朋友圈”：直接复用已有自拍/风景发九宫格朋友圈；长耗时拍照可被“不用发给我 / 别发了 / 你去发朋友圈”在数秒内叫停或改道；“发九宫格给我”仍按发照片处理。清理了“不愿用 AI 生成自拍”等过时记忆冲突，并加入更自然的行为准则与主动消息续聊。详见 [全局大脑](docs/GLOBAL_BRAIN.md)。
 - **4.7.0 自动检测更新**：启动时及后台定时检查 GitHub Releases；发现新版本时弹窗展示版本/更新说明，可打开下载页、查看发布页、忽略此版本（可在「关于」取消忽略）。只提示，不自动下载或静默安装。详见 [自动检测更新](docs/AUTO_UPDATE.md)。
@@ -39,7 +40,7 @@
 直接运行发布目录里的安装包：
 
 ```
-release\WeChatBot_Setup_4.8.1.exe
+release\WeChatBot_Setup_4.9.0.exe
 ```
 
 默认安装到 `%LOCALAPPDATA%\Programs\WeChatBot`（无需管理员权限）。首次启动会把安装包内附带的数据快照复制到 `%LOCALAPPDATA%\WeChatBot`，之后升级不覆盖数据。
@@ -64,9 +65,9 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 构建产物：
 
 - `dist\WeChatBot.exe`：单文件桌面应用（含全部依赖与数据快照）。
-- `release\WeChatBot_Setup_4.8.1.exe`：安装包（Inno Setup 7）。
+- `release\WeChatBot_Setup_4.9.0.exe`：安装包（Inno Setup 7）。
 
-开发模式下数据仍沿用项目目录（`config.py`、`prompts/`、`CoreMemory/` 等）；打包运行时数据位于 `%LOCALAPPDATA%\WeChatBot`。可用环境变量 `WECHATBOT_DATA_DIR` 指定其他数据目录，`WECHATBOT_PORTABLE=1` 或可执行文件旁放置 `portable.flag` 启用便携模式（数据放在可执行文件同级的 `data/`）。
+开发模式下数据仍沿用项目目录（`config.py`、`prompts/`、`CoreMemory/` 等）；语音资源（`breeze/`、`models/sense-voice/`）开发模式优先找项目根，找不到时回退 `%LOCALAPPDATA%\WeChatBot`（也可用 `WECHATBOT_BREEZE_DIR` / `WECHATBOT_SENSEVOICE_DIR` 指定）；打包运行时数据位于 `%LOCALAPPDATA%\WeChatBot`。可用环境变量 `WECHATBOT_DATA_DIR` 指定其他数据目录，`WECHATBOT_PORTABLE=1` 或可执行文件旁放置 `portable.flag` 启用便携模式（数据放在可执行文件同级的 `data/`）。
 
 4.6.0 新增的数据文件同样位于数据目录：`life_state.json`（当天生活状态）、`global_memory.json`（跨聊天全局记忆）、`global_memory_state.json`（提取水位）、`moments_state.json`（自动朋友圈状态/最近发布）、`moments_trigger.json`（立即发布请求）、`friend_accept_state.json`（每日通过好友计数）。它们只保存在本机，升级不覆盖。
 
@@ -86,6 +87,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/LATEST_WECHAT.md` | 最新版微信（4.2.x）兼容说明：后端自动选择、实测、数据/权限、排查 |
 | `docs/AUTO_MOMENTS.md` | 自动发朋友圈：字段、调度/去重、手动触发、隐私与限制 |
 | `docs/AUTO_UPDATE.md` | 自动检测更新：字段、检查流程、更新弹窗、忽略版本、发布页回退与限制 |
+| `docs/VOICE.md` | 4.9.0 语音功能：Breeze TTS 语音消息、SenseVoice 识别、自动接听语音电话、依赖资源与排查 |
 | `docs/GLOBAL_BRAIN.md` | 4.8.0 全局大脑：跨聊天工作记忆、对话行动路由、九宫格朋友圈、取消/改口与隐私边界 |
 | `docs/LIFE_AND_MEMORY.md` | 活人感：生活模拟、跨聊天全局记忆的字段与数据文件 |
 | `docs/AUTO_FRIEND_ACCEPT.md` | 自动通过好友申请：字段、风险提示、实现与限制 |
@@ -93,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/` | 开发文档（Bot 修复清单、论坛后端接口说明、各版本验证记录） |
 | `legacy/` | 旧版 Web 配置器与批处理脚本归档（`templates/`、`Run.bat`、旧更新器、依赖 wheel 等），新版 App 不再使用 |
 | `config_editor.py`、`diagnostic_standalone/` | 旧版 Web 配置器与诊断工具；其中 `config_editor.py` 与诊断脚本同时是 `wxautox4_wechatbot` 授权校验所需的项目标记文件，保留在根目录 |
-| `release/WeChatBot_Setup_4.8.1.exe` | 最终安装包；`release/screenshots/` 为界面截图，`release/使用说明.md` 为使用手册 |
+| `release/WeChatBot_Setup_4.9.0.exe` | 最终安装包；`release/screenshots/` 为界面截图，`release/使用说明.md` 为使用手册 |
 
 ## 支持开发者 / 联系开发者
 

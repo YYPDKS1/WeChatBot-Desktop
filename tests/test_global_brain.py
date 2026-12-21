@@ -135,21 +135,21 @@ class GlobalBrainTests(unittest.TestCase):
         self.assertLessEqual(len(brain["events"]), gb.MAX_EVENTS)
 
     def test_plan_heuristic(self):
-        gb.note_incoming_message("2", "去东钱湖", path=self.path)
+        gb.note_incoming_message("2", "去西湖", path=self.path)
         brain = gb.load_brain(self.path)
-        self.assertIn("去东钱湖", brain["plans"])
+        self.assertIn("去西湖", brain["plans"])
         self.assertTrue(any(e["kind"] == "plan" for e in brain["events"]))
 
     def test_prompt_block_privacy_and_content(self):
-        gb.note_incoming_message("2", "去东钱湖", path=self.path)
+        gb.note_incoming_message("2", "去西湖", path=self.path)
         gb.record_event("九宫格朋友圈已发布", kind="action_done", chat="2", path=self.path)
         gb.note_incoming_message("测试寝室群", "大家晚上好", privacy="group", path=self.path)
         private_block = gb.format_brain_block(chat="2", is_group=False, path=self.path)
         self.assertIn("全局大脑", private_block)
-        self.assertIn("东钱湖", private_block)
+        self.assertIn("西湖", private_block)
         self.assertIn("九宫格朋友圈已发布", private_block)
         group_block = gb.format_brain_block(chat="测试寝室群", is_group=True, path=self.path)
-        self.assertNotIn("去东钱湖", group_block)
+        self.assertNotIn("去西湖", group_block)
         self.assertNotIn("九宫格朋友圈已发布", group_block)
         self.assertIn("全局大脑", group_block)
 
@@ -158,17 +158,17 @@ class GlobalBrainTests(unittest.TestCase):
         self.assertIn("不要每条消息", gb.BEHAVIOR_GUIDE)
 
     def test_summary_roundtrip_and_news_detection(self):
-        gb.note_incoming_message("2", "去东钱湖", path=self.path)
+        gb.note_incoming_message("2", "去西湖", path=self.path)
         brain = gb.load_brain(self.path)
         msgs = gb.build_brain_update_messages(brain, path=self.path)
         self.assertEqual(msgs[0]["role"], "system")
         self.assertIn("全局大脑", msgs[0]["content"])
-        self.assertIn("东钱湖", msgs[1]["content"])
-        parsed = gb.parse_brain_summary('```json\n{"topics":["去东钱湖"],"plans":["约好去东钱湖"],"open_loops":["准备九宫格朋友圈"],"user_state":"想出门","recent_events":[{"kind":"plan","text":"约好去东钱湖","visibility":"private"}]}\n```')
+        self.assertIn("西湖", msgs[1]["content"])
+        parsed = gb.parse_brain_summary('```json\n{"topics":["去西湖"],"plans":["约好去西湖"],"open_loops":["准备九宫格朋友圈"],"user_state":"想出门","recent_events":[{"kind":"plan","text":"约好去西湖","visibility":"private"}]}\n```')
         self.assertIsNotNone(parsed)
         gb.apply_summary(parsed, path=self.path, ts=time.time())
         after = gb.load_brain(self.path)
-        self.assertIn("约好去东钱湖", after["plans"])
+        self.assertIn("约好去西湖", after["plans"])
         self.assertIn("准备九宫格朋友圈", after["open_loops"])
         self.assertEqual(after["user_state"], "想出门")
         self.assertGreater(after["summary_at"], 0)
@@ -189,10 +189,10 @@ class GlobalBrainTests(unittest.TestCase):
         self.assertTrue(gb.has_news_since_summary(gb.load_brain(self.path), now=2000, min_interval=100))
 
     def test_moments_state_block(self):
-        gb.note_incoming_message("2", "去东钱湖", path=self.path)
+        gb.note_incoming_message("2", "去西湖", path=self.path)
         gb.record_event("答应了九宫格", kind="request", open_loop="发九宫格", path=self.path)
         block = gb.format_state_for_moments(path=self.path)
-        self.assertIn("东钱湖", block)
+        self.assertIn("西湖", block)
         self.assertIn("九宫格", block)
 
 

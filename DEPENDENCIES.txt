@@ -74,6 +74,21 @@ wxauto4；确保在任何情况下都有GPL-3.0兼容的实现可用。
 - filelock: Unlicense (GPL-3.0兼容)
 - typing-extensions: PSF License (GPL-3.0兼容)
 
+语音功能附加依赖（4.9.0，均为本机运行，不随安装包捆绑模型）:
+------------------------------------------------------------
+- numpy: BSD 3-Clause License (GPL-3.0兼容) — 音频重采样/波形处理
+- sounddevice: MIT License (GPL-3.0兼容；依赖 PortAudio，MIT) — 把 TTS 音频播放到虚拟声卡
+- SoundCard: BSD 3-Clause License (GPL-3.0兼容) — 枚举/切换默认录音设备、扬声器回环采集
+- sherpa-onnx (含 sherpa-onnx-core): Apache License 2.0 (GPL-3.0兼容) — 本机 SenseVoice 语音识别
+- cffi: MIT License (GPL-3.0兼容) — soundcard 依赖
+- VB-Audio Virtual Cable（独立安装的虚拟声卡驱动，非本仓库代码）:
+  VB-Audio 的授权为可免费使用/再分发（Donationware），与本项目 GPL-3.0 代码相互独立；
+  用户需自行从 https://vb-audio.com/Cable/ 安装，用于把合成的语音送入微信的麦克风。
+- Breeze TTS（breeze-server.exe / breeze-tts-2 GGUF 模型 / 许可证文件）与
+  SenseVoice 模型（model.int8.onnx / tokens.txt）为用户自行放置在
+  %LOCALAPPDATA%\WeChatBot\breeze 与 %LOCALAPPDATA%\WeChatBot\models\sense-voice 的
+  本地运行资源，不包含在本项目源码与安装包内，遵循其各自许可证。
+
 许可证兼容性说明 / License Compatibility Notes:
 =============================================
 - 所有列出的依赖库许可证均与GPL-3.0兼容

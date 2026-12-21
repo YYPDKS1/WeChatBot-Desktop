@@ -144,6 +144,9 @@ SECTION_ALIASES: dict[str, str] = {
     "moment": "message",
     "life": "message",
     "lifesim": "message",
+    "voice": "message",
+    "tts": "message",
+    "breeze": "message",
     "global_memory": "message",
     "friendaccept": "message",
     "friend_accept": "message",
@@ -302,6 +305,22 @@ GROUP_CARD_PLANS: dict[str, dict[str, Any]] = {
             ("toggle", "ENABLE_GLOBAL_MEMORY"),
         ),
         "info_note": "生活状态与全局记忆由 Bot 在后台定时生成并维护（数据目录下的 life_state.json / global_memory.json）；聊天、主动消息和朋友圈共用同一份状态。修改后保存即可，Bot 动态读取；如未生效可重启 Bot。",
+    },
+    "voice": {
+        "icon": "settings",
+        "rows": (
+            ("toggle", "ENABLE_VOICE_TTS"),
+            ("pair", "VOICE_REPLY_MODE", "VOICE_MAX_SECONDS"),
+            ("full", "BREEZE_SERVER_URL"),
+            ("toggle", "BREEZE_AUTO_START"),
+            ("full", "BREEZE_VOICE_INSTRUCTION"),
+            ("pair", "BREEZE_CFG_SCALE", "ENABLE_VOICE_ASR"),
+            ("toggle", "ENABLE_VOICE_CALL_ANSWER"),
+            ("full", "VOICE_CALL_GREETING"),
+            ("full", "VOICE_CALL_MAX_SECONDS"),
+        ),
+        "warning": "发送语音消息会临时把系统默认麦克风切到 VB-Cable 的 CABLE Output，并把 TTS 声音播到 CABLE Input；发送/接听期间请不要操作微信窗口或切换前台窗口。安装包不附带 Breeze TTS、SenseVoice 模型与 VB-Cable，需按 docs/VOICE.md 自行准备。",
+        "info_note": "语音电话来电识别为通用探测（找名字含“接听”的按钮），微信改版时可能失效；AI 播报期间对方插话可能被截断。保存后重启 Bot 生效；修改语音相关配置后建议重启 Bot。",
     },
     "friendaccept": {
         "icon": "user-plus",
@@ -2071,11 +2090,11 @@ class SettingsPage(QWidget):
             self._intro_strip(
                 "messages-square",
                 "这里的设置决定机器人在群聊与私聊中的回复方式、表情包与主动消息节奏、自动发朋友圈、活人感与全局记忆、"
-                "自动通过好友申请以及链接读取。修改保存在本机 config.py；自动发朋友圈、活人感与全局记忆、"
+                "语音（Breeze TTS / 语音消息 / 语音电话）、自动通过好友申请以及链接读取。修改保存在本机 config.py；自动发朋友圈、活人感与全局记忆、"
                 "自动通过好友申请由 Bot 动态读取，保存即可（如未生效可重启 Bot）；其余设置保存后需重启 Bot 才会生效。",
             )
         )
-        for group_id in ("group", "emoji", "auto", "moments", "life", "friendaccept", "fetch"):
+        for group_id in ("group", "emoji", "auto", "moments", "life", "voice", "friendaccept", "fetch"):
             layout.addWidget(self._build_group_card(group_id, "message"))
 
     def _build_memory_page(self, layout: QVBoxLayout) -> None:

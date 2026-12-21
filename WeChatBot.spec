@@ -60,7 +60,9 @@ add_data("diagnostic_standalone", "diagnostic_standalone")
 # uiautomation loads its native DLLs (UIAutomationClient_VC140_X64.dll etc.)
 # via ctypes from package_dir/bin; without collect_all the frozen EXE silently
 # loses UIA and falls back to the slow/flaky OCR sender (messages may not send).
-for package in ("wxautox4_wechatbot", "wxauto4", "comtypes", "uiautomation", "docx", "openpyxl", "pptx"):
+for package in ("wxautox4_wechatbot", "wxauto4", "comtypes", "uiautomation", "docx", "openpyxl", "pptx",
+                # 4.9.0 语音：sounddevice 带 PortAudio DLL、soundcard 走 cffi、sherpa_onnx 带本机识别原生库
+                "sounddevice", "soundcard", "cffi", "_cffi_backend", "sherpa_onnx"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
         datas += pkg_datas
@@ -69,7 +71,8 @@ for package in ("wxautox4_wechatbot", "wxauto4", "comtypes", "uiautomation", "do
     except Exception as exc:  # package is optional / not installed
         print(f"[spec] collect_all({package}) skipped: {exc}")
 
-for dist_name in ("wxautox4-wechatbot", "wxauto4", "wechatauto-replica"):
+for dist_name in ("wxautox4-wechatbot", "wxauto4", "wechatauto-replica",
+                  "sherpa-onnx", "sherpa-onnx-core", "sounddevice", "SoundCard"):
     try:
         datas += copy_metadata(dist_name)
     except Exception as exc:
@@ -113,6 +116,8 @@ hiddenimports += [
     "app.data_ops",
     "app.deepseek",
     "app.imagegen",
+    # 4.9.0 Breeze TTS 语音（语音消息 / 语音电话 / SenseVoice 识别）
+    "app.voice",
     "app.workspaces",
     "app.workspace_agent",
     "app.forum",

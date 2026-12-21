@@ -213,3 +213,17 @@ CHAT_TYPE_OVERRIDES = {}
 
 # 配置结构版本（用于升级时自动迁移新默认值，请勿手动修改）
 CONFIG_SCHEMA_VERSION = 3
+
+# Breeze TTS 语音（4.9.0）：本地 Breeze TTS 合成语音 → 经 VB-Audio Virtual Cable 发送微信语音消息 / 接听语音电话
+# 需要有：VB-Cable 虚拟声卡；breeze/breeze-server.exe + 模型；models/sense-voice 识别模型
+ENABLE_VOICE_TTS = True
+VOICE_REPLY_MODE = '收到语音消息时'
+VOICE_MAX_SECONDS = 60
+BREEZE_SERVER_URL = 'http://127.0.0.1:8797'
+BREEZE_AUTO_START = True
+BREEZE_VOICE_INSTRUCTION = '一位温柔亲和的年轻女性，声音软糯自然，带一点撒娇的亲昵感，语速自然，口语化生活化。'
+BREEZE_CFG_SCALE = 2.5
+ENABLE_VOICE_ASR = True
+ENABLE_VOICE_CALL_ANSWER = True
+VOICE_CALL_GREETING = '喂？知夏在呢，怎么啦～'
+VOICE_CALL_MAX_SECONDS = 300

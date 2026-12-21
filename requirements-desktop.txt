@@ -29,5 +29,14 @@ wechatauto-replica>=1.3.0.10
 # 可选：旧版微信 / 最后降级控制库
 wxauto4>=41.1.7
 
+# 4.9.0 Breeze TTS 语音（语音消息 / 语音电话接听）
+# Breeze TTS 服务 breeze-server.exe + 模型 + SenseVoice 模型需另行放置到
+# %LOCALAPPDATA%\WeChatBot\breeze 与 %LOCALAPPDATA%\WeChatBot\models\sense-voice；
+# 还需要 VB-Audio Virtual Cable 虚拟声卡（把 TTS 声音注入微信的麦克风）。
+numpy>=2.0
+sounddevice>=0.5
+SoundCard>=0.4
+sherpa-onnx>=1.12
+
 # 构建 EXE / 安装包（仅开发构建时需要）
 PyInstaller==6.22.3

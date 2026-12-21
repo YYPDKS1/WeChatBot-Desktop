@@ -50,6 +50,8 @@ from app import life as life_api
 # 全局记忆（4.6.0，跨聊天共享）
 from app import global_memory as global_memory_api
 from app import global_brain as global_brain_api
+# Breeze TTS 语音（4.9.0）：语音消息发送 / 语音电话接听 / SenseVoice 识别
+from app import voice as voice_api
 
 # DeepSeek 官方 API 辅助模块（app/deepseek.py）：模型/端点/Key 解析、服务端工具与 extra_body 构建
 from app.deepseek import (
@@ -2535,6 +2537,53 @@ def message_listener(msg, chat):
         return None
 
 
+def _voice_extract_message_pcm(msg):
+    """4.9.0：尽力从微信语音消息对象里取音频并转成 (pcm, sr)；取不到返回 None。"""
+    if msg is None:
+        return None
+    try:
+        candidates = ('audio_path', 'voice_path', 'wav_path', 'file_path', 'path', 'voice', 'audio', 'voice_data', 'audio_data')
+        for name in candidates:
+            try:
+                val = getattr(msg, name, None)
+            except Exception:
+                val = None
+            if val is None:
+                continue
+            if isinstance(val, (bytes, bytearray)) and len(val) > 64:
+                blob = bytes(val)
+                try:
+                    if blob[:4] == b'RIFF':
+                        return voice_api.wav_bytes_to_pcm(blob)
+                except Exception:
+                    continue
+            if isinstance(val, (str, os.PathLike)):
+                p = str(val)
+                try:
+                    if os.path.isfile(p) and os.path.getsize(p) > 200:
+                        if p.lower().endswith('.wav'):
+                            return voice_api.read_wav(p)
+                        blob = Path(p).read_bytes()
+                        if blob[:4] == b'RIFF':
+                            return voice_api.wav_bytes_to_pcm(blob)
+                except Exception:
+                    continue
+        for meth in ('to_wav', 'get_wav', 'to_audio', 'save_voice'):
+            fn = getattr(msg, meth, None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if isinstance(res, (str, os.PathLike)) and os.path.isfile(str(res)):
+                        return voice_api.read_wav(str(res))
+                    if isinstance(res, (bytes, bytearray)) and bytes(res)[:4] == b'RIFF':
+                        return voice_api.wav_bytes_to_pcm(bytes(res))
+                except Exception:
+                    continue
+    except Exception:
+        return None
+    return None
+
+
 def _handle_incoming_message(msg, chat):
     global can_send_messages
     who = _resolve_chat_who(chat)
@@ -2588,6 +2637,17 @@ def _handle_incoming_message(msg, chat):
         except Exception as e:
             logger.warning(f"语音转文字失败: {e}")
             voicetext = None
+        # 4.9.0：微信没转出文字时，用本机 SenseVoice 兜底识别语音消息
+        if not voicetext:
+            try:
+                if voice_api.get_voice_settings().get('ENABLE_VOICE_ASR', True):
+                    _voice_pcm_info = _voice_extract_message_pcm(msg)
+                    if _voice_pcm_info:
+                        voicetext = voice_api.transcribe_audio(_voice_pcm_info[0], _voice_pcm_info[1]) or None
+                        if voicetext:
+                            logger.info(f"SenseVoice 识别语音消息: {str(voicetext)[:80]}")
+            except Exception as _asr_err:
+                logger.debug(f"SenseVoice 语音识别兜底失败: {_asr_err}")
         original_content = f"[语音消息]: {voicetext if voicetext else '[无法识别的语音]'}"
 
     if msgtype == 'link':
@@ -3555,11 +3615,117 @@ def _handle_text_command_if_any(original_content: str, user_id: str) -> bool:
                 send_reply(user_id, user_id, user_id, command_label, error_text, is_system_message=True)
             return True
 
+        # ---- 4.9.0 语音相关指令 ----
+        _voice_text_arg = None
+        for _vp in ('/语音 ', '/voice ', '/语音:', '/语音：', '/voice:'):
+            if normalized.startswith(_vp):
+                _voice_text_arg = normalized[len(_vp):].strip()
+                break
+        if normalized in ('/语音', '/voice') or _voice_text_arg is not None:
+            _vsettings = voice_api.get_voice_settings()
+            if not _vsettings.get('ENABLE_VOICE_TTS', True):
+                reply_text = '语音功能已关闭：请先在设置里开启「启用语音功能」(ENABLE_VOICE_TTS)。'
+                send_reply(user_id, user_id, user_id, '[命令]/语音', reply_text, is_system_message=True)
+                return True
+            if not _voice_text_arg:
+                reply_text = '用法：/语音 你想说的话（例如：/语音 知夏在呢，怎么啦）'
+                send_reply(user_id, user_id, user_id, '[命令]/语音', reply_text, is_system_message=True)
+                return True
+            _vres = voice_api.send_voice_text(user_id, _voice_text_arg, settings=_vsettings)
+            if not _vres.get('ok'):
+                reply_text = f"语音消息发送失败：{_vres.get('error') or '未知错误'}"
+                send_reply(user_id, user_id, user_id, '[命令]/语音', reply_text, is_system_message=True)
+            else:
+                logger.info(f"[命令]/语音 已在 {user_id} 发送语音消息 {_vres.get('duration')}s")
+            return True
+
+        if normalized.startswith('/语音回复') or normalized.startswith('/vreply'):
+            _arg = normalized.split(None, 1)[1].strip() if len(normalized.split(None, 1)) > 1 else ''
+            _map = {
+                '关': '关闭', '关闭': '关闭', 'off': '关闭', '0': '关闭',
+                '语音': '收到语音消息时', '收到语音消息时': '收到语音消息时', 'auto': '收到语音消息时', '开': '收到语音消息时', '开启': '收到语音消息时', '1': '收到语音消息时',
+                '总是': '总是', '总是语音': '总是', 'all': '总是', 'on': '总是',
+            }
+            if not _arg or _arg.lower() not in _map:
+                _cur = str(get_dynamic_config('VOICE_REPLY_MODE', '收到语音消息时'))
+                reply_text = (
+                    f"当前自动语音回复模式：{_cur}\n"
+                    "用法：/语音回复 开（收到语音消息时用语音回）| /语音回复 总是 | /语音回复 关"
+                )
+            else:
+                _new_mode = _map[_arg.lower()]
+                try:
+                    from app.config_store import save_config as _save_cfg
+                    _save_cfg({'VOICE_REPLY_MODE': _new_mode})
+                    reply_text = f'已设置自动语音回复模式为：{_new_mode}'
+                except Exception as _e:
+                    logger.error(f"保存 VOICE_REPLY_MODE 失败: {_e}")
+                    reply_text = '设置失败，请稍后再试。'
+            send_reply(user_id, user_id, user_id, '[命令]/语音回复', reply_text, is_system_message=True)
+            return True
+
+        if normalized.startswith('/接听电话') or normalized.startswith('/call'):
+            _arg = normalized.split(None, 1)[1].strip().lower() if len(normalized.split(None, 1)) > 1 else ''
+            if _arg in ('开', '开启', 'on', '1'):
+                _ok = _update_config_boolean('ENABLE_VOICE_CALL_ANSWER', True)
+                reply_text = '已开启自动接听语音电话。' if _ok else '操作失败，请稍后再试。'
+            elif _arg in ('关', '关闭', 'off', '0'):
+                _ok = _update_config_boolean('ENABLE_VOICE_CALL_ANSWER', False)
+                reply_text = '已关闭自动接听语音电话。' if _ok else '操作失败，请稍后再试。'
+            else:
+                _cur = '开启' if get_dynamic_config('ENABLE_VOICE_CALL_ANSWER', True) else '关闭'
+                reply_text = f'自动接听语音电话：{_cur}\n用法：/接听电话 开 | /接听电话 关'
+            send_reply(user_id, user_id, user_id, '[命令]/接听电话', reply_text, is_system_message=True)
+            return True
+
         # 未匹配命令
         return False
     except Exception as e:
         logger.error(f"处理文本命令失败: {e}", exc_info=True)
         return False
+
+def _voice_call_reply(text: str, caller: str) -> str:
+    """4.9.0 语音电话：把对方说的话交给 DeepSeek 生成简短口语回复（尽量匹配来电联系人）。"""
+    try:
+        text = str(text or '').strip()
+        if not text:
+            return ''
+        if not voice_api.get_voice_settings().get('ENABLE_VOICE_TTS', True):
+            return ''
+        target = None
+        try:
+            for u in user_names:
+                if u and caller and (u == caller or u in caller or caller in str(u)):
+                    target = u
+                    break
+        except Exception:
+            target = None
+        if not target:
+            try:
+                target = user_names[0] if len(user_names) == 1 else (caller or (user_names[0] if user_names else ''))
+            except Exception:
+                target = caller or ''
+        if not target:
+            return ''
+        hint = ('现在正在和对方进行实时语音通话：请用自然、口语化、简短的一两句话回答（尽量不超过 45 个字），'
+                '不要使用列表、表情符号、动作描写或括号；就像接电话聊天一样。')
+        reply = get_deepseek_response(
+            f"[语音通话] 对方说：{text}", target, store_context=True, max_tokens=200,
+            extra_system_hint=hint,
+        )
+        reply = str(reply or '')
+        if '</think>' in reply:
+            reply = reply.split('</think>', 1)[1]
+        try:
+            reply, _markers = imagegen.split_image_markers(reply)
+        except Exception:
+            pass
+        reply = reply.replace('## 记忆片段', '').strip()
+        return reply[:150]
+    except Exception as e:
+        logger.warning(f"语音电话生成回复失败: {e}")
+        return ''
+
 
 def handle_wxauto_message(msg, who, content_override=None):
     """
@@ -4504,7 +4670,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     """4.6.1: 处理“发我自拍/照片/风景照/九宫格”请求。
 
     与普通画图不同：这是明确的“要她的照片”，不再交给 AI 自由发挥（模型会入戏拒绝/拖延），
-    而是按数量生成：自拍用固定外貌（与之前发给 2 的照片一致）+ 多种场景；风景用预设生活化场景；
+    而是按数量生成：自拍用固定外貌（与之前发给对方 的照片一致）+ 多种场景；风景用预设生活化场景；
     最多 9 张；先发一句自然回应，再逐张生成发送，最后统一说明并写入一轮上下文。
     """
     started = time.time() if started is None else started
@@ -5335,6 +5501,18 @@ def process_user_messages(user_id):
             reply = get_deepseek_response(merged_message, user_id, store_context=True)
         model_elapsed += time.time() - _t
 
+        # --- 4.9.0：决定这次是否用语音消息回复（VOICE_REPLY_MODE） ---
+        voice_reply = False
+        try:
+            if not is_auto_message:
+                _vmode = str(get_dynamic_config('VOICE_REPLY_MODE', '收到语音消息时') or '').strip()
+                if _vmode == '总是':
+                    voice_reply = True
+                elif _vmode == '收到语音消息时' and '[语音消息]' in str(merged_message or ''):
+                    voice_reply = True
+        except Exception:
+            voice_reply = False
+
         # --- 发送最终回复 ---
         if reply:
             # 如果回复中包含思考标签（如 Deepseek R1），移除它
@@ -5357,7 +5535,7 @@ def process_user_messages(user_id):
                     _replace_last_assistant_context(user_id, clean_reply)
                     if clean_reply:
                         _t = time.time()
-                        send_reply(user_id, sender_name, username, merged_message, clean_reply)
+                        send_reply(user_id, sender_name, username, merged_message, clean_reply, voice_reply=voice_reply)
                         send_elapsed += time.time() - _t
                         timing_reply_sent = True
                     _auto_img_t0 = time.time()
@@ -5391,7 +5569,7 @@ def process_user_messages(user_id):
                         )
                 else:
                     _t = time.time()
-                    send_reply(user_id, sender_name, username, merged_message, reply)
+                    send_reply(user_id, sender_name, username, merged_message, reply, voice_reply=voice_reply)
                     send_elapsed += time.time() - _t
                     timing_reply_sent = True
             else:
@@ -5426,7 +5604,7 @@ def process_user_messages(user_id):
             f"{'' if timing_reply_sent else ' (未发送回复)'}"
         )
 
-def send_reply(user_id, sender_name, username, original_merged_message, reply, is_system_message=False):
+def send_reply(user_id, sender_name, username, original_merged_message, reply, is_system_message=False, voice_reply=False):
     """发送回复消息，可能分段发送，并管理发送标志。
 
     延迟策略（动态读取 config，旧配置缺键时回退 globals/默认值）：
@@ -5478,7 +5656,7 @@ def send_reply(user_id, sender_name, username, original_merged_message, reply, i
 
         # --- 表情包发送逻辑 ---
         emoji_path = None
-        if ENABLE_EMOJI_SENDING and not is_system_message:
+        if ENABLE_EMOJI_SENDING and not is_system_message and not voice_reply:
             emotion = is_emoji_request(reply)
             if emotion:
                 logger.info(f"触发表情请求（概率{EMOJI_SENDING_PROBABILITY}%） 用户 {user_id}，情绪: {emotion}")
@@ -5493,6 +5671,22 @@ def send_reply(user_id, sender_name, username, original_merged_message, reply, i
         if not parts:
             logger.warning(f"回复消息在分割/清理后为空，无法发送给 {user_id}。")
             return
+
+        # --- 4.9.0：语音回复（Breeze TTS → 微信语音消息）；失败自动回退为文字发送 ---
+        if voice_reply and not is_system_message:
+            _voice_text = ''.join(
+                p for p in parts if p not in ('[tickle]', '[tickle_self]', '[recall]')
+            ).strip()
+            if _voice_text:
+                _vsettings = voice_api.get_voice_settings()
+                if _vsettings.get('ENABLE_VOICE_TTS', True):
+                    _vres = voice_api.send_voice_text(user_id, _voice_text, settings=_vsettings)
+                    if _vres.get('ok'):
+                        logger.info(f"已向 {user_id} 发送语音回复 {_vres.get('duration')}s（{sender_name}）")
+                        if ENABLE_MEMORY:
+                            log_ai_reply_to_memory(username, _voice_text)
+                        return
+                    logger.warning(f"语音回复失败，回退为文字发送（{user_id}）: {_vres.get('error')}")
 
         # --- 构建消息队列（文本+表情+拍一拍随机插入）---
         message_actions = []
@@ -9503,6 +9697,29 @@ def main():
             )
         except Exception as e:
             logger.warning(f"启动自动通过好友申请线程失败（其它功能不受影响）: {e}")
+
+        # Breeze TTS 语音（4.9.0）：语音电话接听线程 + 预热本地 Breeze 服务（开关动态读取配置）
+        try:
+            _voice_svc = voice_api.start_call_service(_voice_call_reply, logger=logger)
+            _vcfg = voice_api.get_voice_settings()
+            if _voice_svc is not None:
+                logger.info(
+                    "语音功能线程已启动（TTS: %s；语音自动回复: %s；自动接听电话: %s；Breeze: %s）"
+                    % (
+                        '开启' if _vcfg.get('ENABLE_VOICE_TTS') else '禁用',
+                        _vcfg.get('VOICE_REPLY_MODE'),
+                        '开启' if _vcfg.get('ENABLE_VOICE_CALL_ANSWER') else '关闭',
+                        _vcfg.get('BREEZE_SERVER_URL'),
+                    )
+                )
+            if _vcfg.get('ENABLE_VOICE_TTS', True) and _vcfg.get('BREEZE_AUTO_START', True):
+                _breeze_url = str(_vcfg.get('BREEZE_SERVER_URL') or '')
+                threading.Thread(
+                    target=lambda: voice_api.BreezeServer(_breeze_url).ensure_running(timeout=300.0),
+                    name="BreezeWarmup", daemon=True,
+                ).start()
+        except Exception as e:
+            logger.warning(f"启动语音功能线程失败（其它功能不受影响）: {e}")
 
         # 启动心跳线程
         heartbeat_th = threading.Thread(target=heartbeat_thread_func, name="BotHeartbeatThread", daemon=True)
