@@ -2,7 +2,8 @@
 
 > 一个原生 Windows 桌面应用：黑白极简、ChatGPT 风格的界面，把微信自动回复、角色提示词、记忆、提醒、角色论坛、日志和设置全部整合在**同一个 App** 里。不是网页版，不需要浏览器，也不需要分别启动后台和 Bot。
 
-> **在线官网**：https://yypdks1.github.io/WeChatBot-Desktop/　｜　**下载**：https://github.com/YYPDKS1/WeChatBot-Desktop/releases
+> **在线官网**：https://yypdks1.github.io/WeChatBot-Desktop/
+> **下载**：https://github.com/YYPDKS1/WeChatBot-Desktop/releases
 
 
 ![WeChatBot](assets/banner.png)
