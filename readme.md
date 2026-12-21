@@ -7,7 +7,7 @@
 
 ![WeChatBot](assets/banner.png)
 
-![界面预览](release/screenshots/overview.png)
+![界面预览（4.9.0）](screenshots/overview.png)
 
 ## 亮点
 
@@ -95,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/` | 开发文档（Bot 修复清单、论坛后端接口说明、各版本验证记录） |
 | `legacy/` | 旧版 Web 配置器与批处理脚本归档（`templates/`、`Run.bat`、旧更新器、依赖 wheel 等），新版 App 不再使用 |
 | `config_editor.py`、`diagnostic_standalone/` | 旧版 Web 配置器与诊断工具；其中 `config_editor.py` 与诊断脚本同时是 `wxautox4_wechatbot` 授权校验所需的项目标记文件，保留在根目录 |
-| `release/WeChatBot_Setup_4.9.0.exe` | 最终安装包；`release/screenshots/` 为界面截图，`release/使用说明.md` 为使用手册 |
+| [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) | 最终安装包下载（当前 v4.9.0）；`screenshots/` 为界面截图，[使用说明](使用说明.md) 为使用手册 |
 
 ## 支持开发者 / 联系开发者
 
