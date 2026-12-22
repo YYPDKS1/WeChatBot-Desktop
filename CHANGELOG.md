@@ -7,13 +7,17 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.10.2 (2026年12月22日)
+- **全局 Agent 全面放开，不再限制**：移除监听列表发送白名单（任意联系人或群都能发文字 / 语音 / 图片、打语音电话；`list_chats` 默认列出全部最近会话，`_resolve_target` 支持在整个微信通讯录与群聊里精确 / 模糊匹配）；移除 12 次发送、40 次工具调用、8 轮上限，`DEFAULT_MAX_ROUNDS=0` 由模型自己决定何时结束。请仅在本人有权控制的账号上使用，并在设置中谨慎开启自动接听/自动通过好友等高影响能力。
+- **朋友圈完全交给 Agent 自己判断**：说「纯文本朋友圈 / 不要带图片」时不再被硬编码成「发九宫格」；`post_moment` 新增 `count=0`（纯文字）与 `fresh=true`（全部重新生成、不复用旧图），`_select_moments_assets(reuse_existing=False)` 忽略旧照片，不再自动把单图升级为九宫格；旧 `_handle_global_brain_action` 识别到朋友圈请求后转交全局 Agent。
+- **模型「推理等级」**：`REASONING_EFFORT`（自动 / 关闭 / 低 / 中 / 高，默认自动，设置 → 模型 → 对话模型卡片可见）；DeepSeek 官方映射为 `thinking` 开关，其他 OpenAI 兼容服务商发送 `reasoning_effort`（low / medium / high；关闭为 none；自动不发送）；主对话、AI 助手、全局 Agent、工作区 Agent 均已带入。
+- **4.10.1 修复保留**：朋友圈「没有找到可见范围弹层」——先滚动编辑窗把「谁可以看」滚进可视区再点，UIA 未命中时只按 OCR 可见文字点击；9 图 + 115 字长文案 dry-run 公开/仅自己可见均通过（草稿丢弃）。
+- **测试**：新增 `tests/test_moments_privacy.py` 13 项，全量 **502 项通过**；另验证任意联系人/群、无发送/工具/轮数上限、`count=0` 纯文字、`fresh=true` 全重新生成、推理等级请求透传。
+- 4.10.0 的全局 Agent、设置三模式、多服务商 / 自动获取模型列表、音色预设全部保留；版本 4.10.2。
+
 ## v4.10.1 (2026年12月22日)
-- **全局 Agent 全面放开，不再限制**：移除监听列表发送白名单（任意联系人或群都能发文字 / 语音 / 图片、打语音电话；`list_chats` 默认列出全部最近会话，`_resolve_target` 支持在整个微信通讯录与群聊里精确 / 模糊匹配）；移除 12 次发送（`MAX_SEND_ACTIONS`）、40 次工具调用（`MAX_TOOL_CALLS`）、8 轮（最大 16）上限，`DEFAULT_MAX_ROUNDS=0` 表示不限制轮数，由模型自己决定何时结束。系统提示词与工具描述同步更新。
-- **朋友圈完全交给 Agent 自己判断**：修复用户说「纯文本朋友圈 / 不要带图片」时仍被硬编码回复「发一条九宫格、用之前拍的照片凑九张」的问题——`_handle_global_brain_action` 识别到朋友圈请求后不再走旧 `_handle_moments_chat_action`，而是把原话交给全局 Agent；`post_moment` 新增 `count=0`（纯文字，不选图不带图）与 `fresh=true`（全部重新生成、不复用工作区旧照片），`_select_moments_assets(reuse_existing=False)` 忽略旧照片，不再自动把单图升级为九宫格。
-- **对接模型可选「推理等级」**：`app/config_schema.py` 新增 `REASONING_EFFORT`（自动 / 关闭 / 低 / 中 / 高，默认自动；「设置 → 模型」对话模型卡片普通 / 专家模式可见）；`app/deepseek.py` 新增 `normalize_reasoning_effort` 与 `deepseek_extra(reasoning_effort=...)`：DeepSeek 官方 / DeepSeek 模型映射为 `thinking` 开启或关闭，其他 OpenAI 兼容服务商发送 `reasoning_effort`（low / medium / high；关闭为 none；自动不发送）；主对话（`bot.py`）、`app/ai.py`（对话 / 流式 / 测试连接）、`app/wechat_agent.py`、`app/workspace_agent.py` 均已带上。
-- **修复朋友圈发布时报「没有找到可见范围弹层」**：正文多行或多张图时，「谁可以看」会被滚出编辑窗可视内容区（`qt_scrollarea_viewport`），而 UIA 的 `BoundingRectangle` 仍是未裁剪的逻辑坐标，点击落空（落点还贴着固定的「发表/取消」，有误发风险）。`wxbot.py` 新增可视区矩形/中心校验、滚轮逐格滚动与 `_moment_wait_privacy_layer`；设置可见范围前先把「谁可以看」滚进可视区再点，UIA 未命中时只按 OCR 可见文字点击（不再盲点坐标）；追加图片前也先滚进可视区；弹层类名变化时接受含「私密」单选项的顶层弹层。
-- **验证**：新增 `tests/test_moments_privacy.py` 13 项；全量 **502 项测试通过**；真实微信 9 图 + 115 字长文案 dry-run：公开/仅自己可见均设置成功、9 张图全部加载、草稿丢弃（不发布任何内容）。另验证全局 Agent 任意联系人/群与无发送/工具/轮数上限、朋友圈 count=0 纯文字与 fresh=true 全部重新生成、推理等级请求透传（tests/test_wechat_agent.py、tests/test_deepseek_config_ai.py、tests/test_settings_modes.py、scratch/test_agent_moments_logic.py）。
-- 4.10.0 的全局 Agent、设置三模式、多服务商/自动获取模型列表、音色预设全部保留；版本 4.10.1（本轮不新增版本号，安装包与提交号见 RELEASE_4.10.0_NOTES.md）。
+- **修复朋友圈「没有找到可见范围弹层」**：正文多行或多图时「谁可以看」被滚出编辑窗可视内容区，UIA 坐标为未裁剪逻辑坐标导致点击落空；`wxbot.py` 新增可视区矩形/中心校验、逐格滚轮与 `_moment_wait_privacy_layer`；先滚进可视区再点，UIA 未命中时只按 OCR 可见文字点击（不再盲点）；追加图片前也先滚动；弹层类名变化时接受含「私密」单选项的顶层弹层。
+- 验证：`tests/test_moments_privacy.py` 13 项；真实微信 9 图 + 115 字长文案 dry-run；版本 4.10.1。
 
 ## v4.10.0 (2026年12月22日)
 - **全局 Agent：像真人一样用微信**

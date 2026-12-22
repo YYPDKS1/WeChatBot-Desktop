@@ -47,7 +47,7 @@ from tests.mock_deepseek import (  # noqa: E402
 # --------------------------------------------------------------------------- fixtures
 LEGACY_401_CONFIG = """# -*- coding: utf-8 -*-
 # WeChatBot 4.0.1 config (third-party endpoints)
-LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['619寝室群', '群'], ['AI聊天', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群'], ['AI聊天', '群']]
 
 DEEPSEEK_API_KEY = 'sk-old-third-party-chat'
 DEEPSEEK_BASE_URL = 'https://vg.v1api.cc/v1'
@@ -84,13 +84,13 @@ PRE_SEND_DELAY_MAX = 0.9
 MAX_SEGMENT_DELAY = 2.0
 GROUP_KEYWORD_LIST = ['自定义关键词']
 AUTO_MESSAGE = '自定义主动消息'
-CHAT_TYPE_OVERRIDES = {'619寝室群': 'group', 'AI聊天': 'group'}
+CHAT_TYPE_OVERRIDES = {'测试寝室群': 'group', 'AI聊天': 'group'}
 CUSTOM_KEEP_ME = 'preserved-user-value'
 CONFIG_SCHEMA_VERSION = 2
 """
 
 LEGACY_OFFICIAL_KEYS_CONFIG = """# -*- coding: utf-8 -*-
-LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['619寝室群', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群']]
 DEEPSEEK_API_KEY = 'sk-legit-deepseek-chat'
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 MODEL = 'deepseek-v4-pro'
@@ -347,7 +347,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         # User data/preferences preserved, including extra listeners.
         self.assertEqual(
             cfg["LISTEN_LIST"],
-            [["2", "角色1"], ["333", "角色1"], ["619寝室群", "群"], ["AI聊天", "群"]],
+            [["2", "角色1"], ["333", "角色1"], ["测试寝室群", "群"], ["AI聊天", "群"]],
         )
         self.assertEqual(cfg["MAX_GROUPS"], 33)
         self.assertEqual(cfg["MAX_TOKEN"], 8192)
@@ -360,7 +360,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         self.assertEqual(cfg["GROUP_KEYWORD_LIST"], ["自定义关键词"])
         self.assertEqual(cfg["AUTO_MESSAGE"], "自定义主动消息")
         self.assertEqual(cfg["CUSTOM_KEEP_ME"], "preserved-user-value")
-        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"619寝室群": "group", "AI聊天": "group"})
+        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"测试寝室群": "group", "AI聊天": "group"})
         self.assertTrue(cfg["ENABLE_ONLINE_API"])
         self.assertTrue(cfg["ENABLE_ASSISTANT_MODEL"])
 

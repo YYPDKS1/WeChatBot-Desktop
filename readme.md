@@ -6,11 +6,11 @@
 
 ![WeChatBot](assets/banner.png)
 
-![界面预览（4.10.0）](screenshots/overview.png)
+![界面预览（4.10.2）](screenshots/overview.png)
 
-## 最新版本 4.10.1
+## 最新版本 4.10.2
 
-- **4.10.1 全局 Agent 放开限制 + 朋友圈交给 Agent + 推理等级**：任意联系人或群都能发消息 / 语音 / 图片 / 打电话，不再限制监听列表，也不设发送次数、工具调用或轮数上限；发朋友圈纯文字、单图还是九宫格、要不要重新生成照片完全由模型按你的话决定（不要带图片就发纯文字、不要复用旧照片就全部重新生成）；模型卡片新增「推理等级」（自动 / 关闭 / 低 / 中 / 高）。
+- **4.10.2 全局 Agent 放开限制 + 朋友圈交给 Agent + 推理等级**：任意联系人或群都能发消息 / 语音 / 图片 / 打电话，不再限制监听列表，也不设发送次数、工具调用或轮数上限；发朋友圈纯文字、单图还是九宫格、要不要重新生成照片完全由模型按你的话决定（不要带图片就发纯文字、不要复用旧照片就全部重新生成）；模型卡片新增「推理等级」（自动 / 关闭 / 低 / 中 / 高）。
 - **4.10.1 修复朋友圈「没有找到可见范围弹层」**：正文多行或多图时「谁可以看」被滚出可视区导致点击落空；现在先把可见范围滚进可视区再点，不再盲点坐标，并支持 OCR 可见文字兜底。9 图 + 长篇文案真实微信 dry-run 公开/仅自己可见均成功（草稿丢弃不发布）。
 - **全局 Agent：像真人一样用微信**：DeepSeek function calling 驱动 12 个工具——跨会话说“转告 333 今晚晚点回 / 给 333 发条语音说生日快乐 / 看看谁找我 / 给 333 打个语音电话”；也能发图、发朋友圈、看聊天记录、通过好友申请、写入记忆。任意联系人或群都能发，没有发送次数 / 工具调用 / 轮数上限；发朋友圈纯文字、单图还是九宫格、是否重新生成照片由模型自己判断。
 - **设置三模式**：小白 / 普通 / 专家。小白只看常用开关，普通看全部常规设置，专家显示服务地址、温度、超时等全部参数；切换只改显示，不改配置。
@@ -39,7 +39,7 @@
 ## 下载与安装
 
 - 适用：Windows 10 / 11 x64；安装包不包含 Python 环境。
-- 从 [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) 下载最新 `WeChatBot_Setup_4.10.1.exe`（约 104 MB，SHA-256 见 Release 页面）。
+- 从 [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) 下载最新 `WeChatBot_Setup_4.10.2.exe`（约 104 MB，SHA-256 见 Release 页面）。
 - 首次启动写入示例配置（文件传输助手 / 角色1、空 API Key、自动朋友圈与自动通过好友默认关闭）；在「设置 → 模型」填好 API Key（或选本地 Ollama 等）后启动 Bot。
 - 用户数据保存在 `%LOCALAPPDATA%\WeChatBot`；升级不覆盖已有配置、提示词、聊天记录、记忆与语音资源。
 - 语音需要 VB-Audio Virtual Cable；Breeze TTS 2 与 SenseVoice 可在设置页一键部署 / 自行准备。详见 [docs/VOICE.md](docs/VOICE.md)。
@@ -76,7 +76,7 @@
 ## 源码与构建
 
 - 开发源码即本项目；干净发布导出在 `github_export/WeChatBot-Desktop`，`release/` 下的安装包与截图不提交到仓库。
-- 构建：`tools/build.ps1`（PyInstaller + Inno Setup 7）；测试：`python -m unittest discover -s tests -t . -q`（当前 496 项）。
+- 构建：`tools/build.ps1`（PyInstaller + Inno Setup 7）；测试：`python -m unittest discover -s tests -t . -q`（当前 502 项）。
 - 更详细的开发与验证说明见 [docs/](docs/)；安全/合规信息见 [LICENSE_COMPLIANCE.md](LICENSE_COMPLIANCE.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[DEPENDENCIES.txt](DEPENDENCIES.txt)。
 
 ## 许可

@@ -17,12 +17,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'WeChatBot'),
           StringStruct('FileDescription', 'WeChatBot 微信聊天机器人桌面版'),
-          StringStruct('FileVersion', '4.10.1.0'),
+          StringStruct('FileVersion', '4.10.2.0'),
           StringStruct('InternalName', 'WeChatBot'),
           StringStruct('LegalCopyright', 'GPL-3.0-or-later · based on KouriChat / WeChatBot_WXAUTO_SE'),
           StringStruct('OriginalFilename', 'WeChatBot.exe'),
           StringStruct('ProductName', 'WeChatBot'),
-          StringStruct('ProductVersion', '4.10.1'),
+          StringStruct('ProductVersion', '4.10.2'),
           StringStruct('Comments', 'Native desktop WeChat chatbot with a monochrome ChatGPT-style UI')
         ]
       )
