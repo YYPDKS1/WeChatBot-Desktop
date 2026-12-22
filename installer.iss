@@ -3,7 +3,7 @@
 ;   "C:\Program Files\Inno Setup 7\ISCC.exe" installer.iss
 
 #define MyAppName "WeChatBot"
-#define MyAppVersion "4.10.0"
+#define MyAppVersion "4.10.1"
 #define MyAppPublisher "WeChatBot"
 #define MyAppURL "https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE"
 #define MyAppExeName "WeChatBot.exe"
@@ -24,7 +24,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=release
-OutputBaseFilename=WeChatBot_Setup_4.10.0
+OutputBaseFilename=WeChatBot_Setup_4.10.1
 SetupIconFile=assets\app.ico
 UninstallDisplayIcon={app}\WeChatBot.exe
 UninstallDisplayName=WeChatBot 微信聊天机器人
@@ -40,12 +40,12 @@ CloseApplications=yes
 RestartApplications=no
 AppMutex=WeChatBotDesktopMutex
 SetupLogging=yes
-VersionInfoVersion=4.10.0.0
+VersionInfoVersion=4.10.1.0
 VersionInfoCompany=WeChatBot
 VersionInfoDescription=WeChatBot 微信聊天机器人桌面版 安装程序
 VersionInfoProductName=WeChatBot
-VersionInfoProductVersion=4.10.0
-VersionInfoTextVersion=4.10.0
+VersionInfoProductVersion=4.10.1
+VersionInfoTextVersion=4.10.1
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"

@@ -7,6 +7,11 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.10.1 (2026年12月22日)
+- **修复朋友圈发布时报「没有找到可见范围弹层」**：正文多行或多张图时，「谁可以看」会被滚出编辑窗可视内容区（`qt_scrollarea_viewport`），而 UIA 的 `BoundingRectangle` 仍是未裁剪的逻辑坐标，点击落空（落点还贴着固定的「发表/取消」，有误发风险）。`wxbot.py` 新增可视区矩形/中心校验、滚轮逐格滚动与 `_moment_wait_privacy_layer`；设置可见范围前先把「谁可以看」滚进可视区再点，UIA 未命中时只按 OCR 可见文字点击（不再盲点坐标）；追加图片前也先滚进可视区；弹层类名变化时接受含「私密」单选项的顶层弹层。
+- **验证**：新增 `tests/test_moments_privacy.py` 13 项；全量 **496 项测试通过**；真实微信 9 图 + 115 字长文案 dry-run：公开/仅自己可见均设置成功、9 张图全部加载、草稿丢弃（不发布任何内容）。
+- 4.10.0 的全局 Agent、设置三模式、多服务商/自动获取模型列表、音色预设全部保留；版本 4.10.1。
+
 ## v4.10.0 (2026年12月22日)
 - **全局 Agent：像真人一样用微信**
   - 新增 `app/wechat_agent.py`：DeepSeek function calling 全局 Agent，12 个工具 `list_chats` / `get_chat_history` / `find_contact` / `send_message` / `send_voice` / `send_image` / `post_moment` / `get_moments` / `get_moment_interactions` / `start_voice_call` / `accept_friend_requests` / `remember_fact`；`WeChatGateway` 包装微信读写，发送类工具只允许「监听列表里的联系人 + 当前聊天」（越界返回「不在监听列表里…」），单次最多 12 次发送动作（`MAX_SEND_ACTIONS`）、40 次工具调用（`MAX_TOOL_CALLS`）、8 轮（`DEFAULT_MAX_ROUNDS`）。
@@ -26,7 +31,8 @@
   - 「测试连接」按 API 地址显示服务商名：`DeepSeek 连接成功 · …`、`Ollama 本地 连接成功 · …`、`自定义 API 连接成功 · …`；缺 Key 时提示对应服务商需填写 API Key。
   - `app/ai.py`、`app/wechat_agent.py`、`app/workspace_agent.py`、`app/forum.py`：本地部署服务商（Ollama 11434 / LM Studio 1234 / vLLM 8000 端口或对应预设）允许空 API Key，用占位 Key 请求；远程服务商仍需填写 Key。
   - `app/deepseek.py`：`uses_deepseek_features` 不再把第三方命名空间模型（`deepseek-ai/DeepSeek-V3`、`deepseek/deepseek-chat`）当作 DeepSeek 官方接口，避免向第三方网关发送 `thinking` / 服务端工具字段。
-- 测试：新增 `tests/test_wechat_agent.py`（16 项：命令 / 标记 / 启发式正负例、网关读写工具、越界拦截、发送上限、无 Key 报错、`bot.py` 静态接线）、`tests/test_settings_modes.py`（10 项：三模式逻辑、字段 / 卡片 / 面板可见性、`VOICE_PRESETS` 校验、`SETTINGS_MODE` 存取与非法值校验、offscreen 界面切换与音色预设按钮）与 `tests/test_model_providers.py`（23 项：21 个服务商预设、`detect_provider` / `provider_label_for_base` / `is_key_optional_base`、`fetch_models` 成功 / 排序去重 / 404 回退 `/v1/models` / 401・403・500 / 空列表 / 连接失败 / 本地免 Key、`ai._client` 与 `ai.chat_once`・`ai.test_connection` 免 Key 本地服务商、offscreen 设置页服务商切换 / 获取模型列表校验 / 后台获取回填 / 模式可见性）；全量 483 项通过（2026-12-22）。
+- **修复朋友圈发布「没有找到可见范围弹层」**：正文多行或多张图时，「谁可以看」会被滚出朋友圈编辑窗的可视内容区（`qt_scrollarea_viewport`），而 UIA 返回的 `BoundingRectangle` 仍是未裁剪的逻辑坐标——点击落空，且落点就贴着固定的「发表 / 取消」按钮（有误发风险）。`wxbot.py` 新增 `_moment_editor_viewport`（读取滚动内容区矩形）、`_moment_center_in_viewport`（校验落点是否在可视区内）、`_moment_wheel_editor`（逐格 `mouse_event(MOUSEEVENTF_WHEEL)` 滚轮；实测 `pyautogui.scroll` 在 Qt 自绘窗里 6 格只滚 5px）、`_moment_scroll_into_view`（把控件滚进可视区后再返回可点中心）与 `_moment_wait_privacy_layer`；`_moment_set_privacy` 改为先滚动把「谁可以看」带进可视区再点、UIA 未命中时只按 OCR 可见文字点击（删除原来的盲坐标补点），重试前重新定位；`_moment_add_image_in_editor` 追加图片前也先把「添加图片」滚进可视区；`_moment_find_privacy` 在弹层类名变化时也接受含「私密」单选项的顶层弹层。
+- 测试：新增 `tests/test_wechat_agent.py`（16 项：命令 / 标记 / 启发式正负例、网关读写工具、越界拦截、发送上限、无 Key 报错、`bot.py` 静态接线）、`tests/test_settings_modes.py`（10 项：三模式逻辑、字段 / 卡片 / 面板可见性、`VOICE_PRESETS` 校验、`SETTINGS_MODE` 存取与非法值校验、offscreen 界面切换与音色预设按钮）与 `tests/test_model_providers.py`（23 项：21 个服务商预设、`detect_provider` / `provider_label_for_base` / `is_key_optional_base`、`fetch_models` 成功 / 排序去重 / 404 回退 `/v1/models` / 401・403・500 / 空列表 / 连接失败 / 本地免 Key、`ai._client` 与 `ai.chat_once`・`ai.test_connection` 免 Key 本地服务商、offscreen 设置页服务商切换 / 获取模型列表校验 / 后台获取回填 / 模式可见性）与 `tests/test_moments_privacy.py`（13 项：可视区中心判定、滚动进可视区、可见范围点击 / 无弹层时不盲点 / OCR 兜底、弹层类名兜底、追加图片前滚进可视区）；全量 496 项通过（2026-12-22）。
 - 文档：新增 `docs/GLOBAL_AGENT.md`、`docs/SETTINGS_MODES.md`、`docs/MODEL_PROVIDERS.md`；更新 `docs/VOICE.md`、`readme.md`、`使用说明.md`、`CHANGELOG.md`、官网 `website/` 及 `release\` 同名副本；版本 4.10.0。
 ## v4.9.4 (2026年12月22日)
 - **由接入的模型自己判断是否发语音（`[语音]` 标记）**

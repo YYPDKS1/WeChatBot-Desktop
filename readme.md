@@ -8,8 +8,9 @@
 
 ![界面预览（4.10.0）](screenshots/overview.png)
 
-## 最新版本 4.10.0
+## 最新版本 4.10.1
 
+- **4.10.1 修复朋友圈「没有找到可见范围弹层」**：正文多行或多图时「谁可以看」被滚出可视区导致点击落空；现在先把可见范围滚进可视区再点，不再盲点坐标，并支持 OCR 可见文字兜底。9 图 + 长篇文案真实微信 dry-run 公开/仅自己可见均成功（草稿丢弃不发布）。
 - **全局 Agent：像真人一样用微信**：DeepSeek function calling 驱动 12 个工具——跨会话说“转告 333 今晚晚点回 / 给 333 发条语音说生日快乐 / 看看谁找我 / 给 333 打个语音电话”；也能发图、发朋友圈、看聊天记录、通过好友申请、写入记忆。发送只允许监听列表联系人与当前聊天，单次最多 12 次发送动作。
 - **设置三模式**：小白 / 普通 / 专家。小白只看常用开关，普通看全部常规设置，专家显示服务地址、温度、超时等全部参数；切换只改显示，不改配置。
 - **多服务商 · 自动获取模型列表**：内置 21 个 OpenAI 兼容预设（DeepSeek 官方、OpenAI、Kimi、智谱、通义千问、硅基流动、OpenRouter、Gemini、火山方舟、Ollama / LM Studio / vLLM 等）+ 自定义 API；点「获取模型列表」自动拉取并测试连接，本地服务免 Key。
@@ -17,6 +18,7 @@
 - **语音**：4.9.4 起 AI 按需用 `[语音]` 标记发语音；Breeze TTS 2 可一键部署；自动接听语音电话已用真实来电联调。
 - **全局大脑**：跨聊天记住约定与没做完的事，直接执行“发九宫格朋友圈 / 快发一个 / 别发了”。
 - **设置页修复**：修复「撤销修改」等弹窗点不动/关不掉、设置页一直提示「有未保存的修改」。
+- **朋友圈发布修复**：修复正文多行 / 九宫格时「谁可以看」被滚出编辑窗可视区，导致报「朋友圈可见范围设置失败：没有找到可见范围弹层」的问题；现在先滚动到可视区内再点（不再盲点坐标），UIA 找不到时只按 OCR 可见文字点击，追加图片前也会先滚到「添加图片」。
 
 历史版本与技术细节见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/](docs/)。
 
@@ -36,7 +38,7 @@
 ## 下载与安装
 
 - 适用：Windows 10 / 11 x64；安装包不包含 Python 环境。
-- 从 [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) 下载最新 `WeChatBot_Setup_4.10.0.exe`（约 104 MB，SHA-256 见 Release 页面）。
+- 从 [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) 下载最新 `WeChatBot_Setup_4.10.1.exe`（约 104 MB，SHA-256 见 Release 页面）。
 - 首次启动写入示例配置（文件传输助手 / 角色1、空 API Key、自动朋友圈与自动通过好友默认关闭）；在「设置 → 模型」填好 API Key（或选本地 Ollama 等）后启动 Bot。
 - 用户数据保存在 `%LOCALAPPDATA%\WeChatBot`；升级不覆盖已有配置、提示词、聊天记录、记忆与语音资源。
 - 语音需要 VB-Audio Virtual Cable；Breeze TTS 2 与 SenseVoice 可在设置页一键部署 / 自行准备。详见 [docs/VOICE.md](docs/VOICE.md)。
@@ -73,7 +75,7 @@
 ## 源码与构建
 
 - 开发源码即本项目；干净发布导出在 `github_export/WeChatBot-Desktop`，`release/` 下的安装包与截图不提交到仓库。
-- 构建：`tools/build.ps1`（PyInstaller + Inno Setup 7）；测试：`python -m unittest discover -s tests -t . -q`（当前 483 项）。
+- 构建：`tools/build.ps1`（PyInstaller + Inno Setup 7）；测试：`python -m unittest discover -s tests -t . -q`（当前 496 项）。
 - 更详细的开发与验证说明见 [docs/](docs/)；安全/合规信息见 [LICENSE_COMPLIANCE.md](LICENSE_COMPLIANCE.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[DEPENDENCIES.txt](DEPENDENCIES.txt)。
 
 ## 许可

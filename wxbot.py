@@ -1743,17 +1743,26 @@ class WeChat(_BaseWeChat):
         return self._moment_find_uia_class(("mmui::SnsPublishPanel",))
 
     def _moment_find_privacy(self):
-        """找隐私弹层：必须含「公开/私密」单选项，避免误认同名窗口。"""
+        """找隐私弹层：必须含「私密」单选项，避免误认同名窗口。
+
+        微信 4.2.x 实测弹层是顶层窗口 mmui::XLayerWindow；若以后版本换了
+        弹层类名，只要窗口里同时有「私密」单选项也认，避免死认类名找不到。
+        """
         import uiautomation as auto
+        fallback = None
         for hwnd in self._moment_windows():
             try:
                 root = auto.ControlFromHandle(hwnd)
-                if (root.ClassName or "") not in ("mmui::XLayerWindow", "mmui::XDialog"):
+                if self._moment_dfs_find(root, "RadioButtonControl", "私密", max_depth=12) is None:
                     continue
-                if self._moment_dfs_find(root, "RadioButtonControl", "私密", max_depth=12) is not None:
+                if (root.ClassName or "") in ("mmui::XLayerWindow", "mmui::XDialog"):
                     return hwnd, root
+                if fallback is None:
+                    fallback = (hwnd, root)
             except Exception:
                 continue
+        if fallback is not None:
+            return fallback
         return None, None
 
     def _moment_find_file_dialog(self):
@@ -2198,14 +2207,14 @@ class WeChat(_BaseWeChat):
 
     def _moment_add_image_in_editor(self, edh, image_path, expected_count):
         """点击编辑窗「添加图片」格，通过文件框追加一张图；等待图片格增加。"""
-        root, cell = self._moment_control(edh, "ListItemControl", "添加图片", timeout=4.0)
-        if cell is None:
-            wxlog.warning("朋友圈多图：未找到「添加图片」按钮")
+        # 追加前把「添加图片」格滚进可视区再点（多图/长文时它可能在折叠线以下）
+        cell, center = self._moment_scroll_into_view(edh, "ListItemControl", "添加图片", timeout=4.0)
+        if center is None:
+            wxlog.warning("朋友圈多图：未找到可见的「添加图片」按钮")
             return False
         try:
             import pyautogui
-            rc = cell.BoundingRectangle
-            pyautogui.click((rc.left + rc.right) // 2, (rc.top + rc.bottom) // 2)
+            pyautogui.click(center[0], center[1])
         except Exception as exc:
             wxlog.warning("朋友圈多图：点击「添加图片」失败: %s", exc)
             return False
@@ -2402,53 +2411,198 @@ class WeChat(_BaseWeChat):
             return "公开"
         return ""
 
-    def _moment_scroll_editor_down(self, edh, clicks=-6):
-        """向下滚朋友圈编辑窗（多图时「谁可以看」等控件可能被推出可视区）。"""
+    def _moment_editor_viewport(self, edh):
+        """返回编辑窗滚动内容区的屏幕矩形 (l, t, r, b)。
+
+        微信 4.2.x 的朋友圈编辑窗是自绘控件：正文/图片/「提醒谁看」「谁可以看」
+        都在 qt_scrollarea_viewport 里滚动，底部「发表/取消」固定不动。正文多行
+        或多图时，UIA 里控件的 BoundingRectangle 仍是**未裁剪**的逻辑坐标：
+        直接点它的中心可能落在滚动区之外（甚至正好落到固定的「发表/取消」上）。
+        因此点击前必须先滚进这个可视区，并以这个矩形校验落点。
+        """
         try:
-            import pyautogui
             import win32gui
-            l, t, r, b = win32gui.GetWindowRect(edh)
-            pyautogui.moveTo((l + r) // 2, (t + b) // 2)
-            pyautogui.scroll(clicks)
-            time.sleep(0.45)
+            wl, wt, wr, wb = win32gui.GetWindowRect(edh)
+        except Exception:
+            wl = wt = wr = wb = 0
+        try:
+            import uiautomation as auto
+            root = auto.ControlFromHandle(edh)
+            stack = [root]
+            best = None
+            visited = 0
+            while stack and visited < 800:
+                ctrl = stack.pop()
+                visited += 1
+                try:
+                    if (ctrl.AutomationId or "") == "qt_scrollarea_viewport":
+                        rc = ctrl.BoundingRectangle
+                        cand = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+                        if cand[2] > cand[0] and cand[3] > cand[1]:
+                            if best is None or ((cand[2] - cand[0]) * (cand[3] - cand[1])) > (
+                                (best[2] - best[0]) * (best[3] - best[1])
+                            ):
+                                best = cand
+                    for child in (ctrl.GetChildren() or []):
+                        stack.append(child)
+                except Exception:
+                    continue
+            if best is not None:
+                return best
+        except Exception as exc:
+            wxlog.debug("读取朋友圈编辑窗内容区失败（改用比例估算）: %s", exc)
+        # 兜底：按 410x610 实测编辑窗边距等比例估算（左右 6.1%、上 9.3%、下 19.5%）
+        w = max(1, wr - wl)
+        h = max(1, wb - wt)
+        return (
+            wl + int(round(w * 0.061)),
+            wt + int(round(h * 0.093)),
+            wr - int(round(w * 0.061)),
+            wb - int(round(h * 0.195)),
+        )
+
+    @staticmethod
+    def _moment_center_in_viewport(rect, viewport, margin=6):
+        """控件中心点落在可视内容区（留 margin 边距）内则返回 (cx, cy)，否则 None。"""
+        try:
+            if hasattr(rect, "left"):
+                l, t, r, b = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            else:
+                l, t, r, b = (int(v) for v in rect)
+            vl, vt, vr, vb = (int(v) for v in viewport)
+            cx = (l + r) // 2
+            cy = (t + b) // 2
+        except Exception:
+            return None
+        if vl + margin <= cx <= vr - margin and vt + margin <= cy <= vb - margin:
+            return cx, cy
+        return None
+
+    def _moment_wheel_editor(self, edh, notches, viewport=None):
+        """在编辑窗内容区滚动滚轮（notches>0 向上，<0 向下，一格约 10px）。
+
+        实测 pyautogui.scroll 在 Qt 自绘编辑窗里几乎不动（6 格仅 5px）；
+        逐格 win32api.mouse_event(MOUSEEVENTF_WHEEL) 6 格稳定滚 60px。
+        """
+        try:
+            import win32api
+            import win32con
+            vp = viewport or self._moment_editor_viewport(edh)
+            win32api.SetCursorPos(((vp[0] + vp[2]) // 2, (vp[1] + vp[3]) // 2))
+            time.sleep(0.05)
+            delta = 120 if notches > 0 else -120
+            for _ in range(abs(int(notches))):
+                win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+                time.sleep(0.05)
+            time.sleep(0.25)
             return True
         except Exception as exc:
             wxlog.debug("滚动朋友圈编辑窗失败（忽略）: %s", exc)
             return False
 
+    def _moment_scroll_editor_down(self, edh, clicks=-6):
+        """向下滚朋友圈编辑窗（保留旧接口：内部走逐格滚轮）。"""
+        return self._moment_wheel_editor(edh, clicks)
+
+    def _moment_scroll_into_view(self, edh, kind, name, viewport=None, timeout=1.5, max_notches=30):
+        """找到控件并滚动编辑窗，直到它的中心进入可视内容区。
+
+        返回 (ctrl, (cx, cy))；控件不存在或滚到头仍不可见时返回 (None, None)。
+        每次最多滚 2 格（约 20px），滚动后重新读取 UIA 控件（节点可能重建）。
+        """
+        vp = viewport or self._moment_editor_viewport(edh)
+        root, ctrl = self._moment_control(edh, kind, name, timeout=timeout)
+        if ctrl is None:
+            return None, None
+        scrolled = 0
+        last_rect = None
+        stagnant = 0
+        while ctrl is not None:
+            try:
+                rc = ctrl.BoundingRectangle
+                rect = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            except Exception:
+                return None, None
+            center = self._moment_center_in_viewport(rect, vp)
+            if center is not None:
+                return ctrl, center
+            cy = (rect[1] + rect[3]) // 2
+            down = cy > vp[3]
+            up = cy < vp[1]
+            if not (down or up):
+                # 中心在可视区但落在边距带内：行高大于可视区时按可视范围夹一下落点
+                cx = (rect[0] + rect[2]) // 2
+                cy_in = min(max(cy, vp[1] + 8), vp[3] - 8)
+                if vp[0] + 8 <= cx <= vp[2] - 8 and vp[1] + 8 <= cy_in <= vp[3] - 8:
+                    return ctrl, (cx, cy_in)
+                return None, None
+            if rect == last_rect:
+                stagnant += 1
+                if stagnant >= 2:
+                    break  # 滚不动了（已到顶部/底部）
+            else:
+                stagnant = 0
+            last_rect = rect
+            if scrolled >= max_notches:
+                break
+            step = -2 if down else 2
+            if not self._moment_wheel_editor(edh, step, vp):
+                break
+            scrolled += abs(step)
+            time.sleep(0.2)
+            root, ctrl = self._moment_control(edh, kind, name, timeout=1.0)
+        return None, None
+
+    def _moment_wait_privacy_layer(self, timeout=2.5):
+        """等待可见范围弹层出现；返回 (hwnd, root) 或 (None, None)。"""
+        deadline = time.time() + max(0.2, timeout)
+        while True:
+            ph, pd = self._moment_find_privacy()
+            if pd is not None or time.time() >= deadline:
+                return ph, pd
+            time.sleep(0.2)
+
     def _moment_set_privacy(self, edh, ui_label):
-        """设置可见范围；ui_label 为 '公开' 或 '私密'。返回 (ok, message)。"""
+        """设置可见范围；ui_label 为 '公开' 或 '私密'。返回 (ok, message)。
+
+        先滚动把「谁可以看」带进可视内容区再点它的中心；UIA 找不到时用 OCR 只点
+        截图里看得见的「谁可以看」文字。绝不再用盲坐标补点（折叠区外可能正好是
+        「发表/取消」按钮，误点会直接把没设好隐私的动态发出去）。
+        """
         import pyautogui
         import win32gui
-        # 优先 UIA 点击「谁可以看」，未弹出弹层时再用相对坐标补点一次
-        root, btn = self._moment_control(edh, "ButtonControl", "谁可以看", timeout=1.5)
-        clicked_btn = False
-        if btn is not None:
+        vp = self._moment_editor_viewport(edh)
+        btn, center = self._moment_scroll_into_view(
+            edh, "ButtonControl", "谁可以看", viewport=vp, timeout=1.5
+        )
+        clicked = False
+        if center is not None:
             try:
-                rc = btn.BoundingRectangle
-                pyautogui.click((rc.left + rc.right) // 2, (rc.top + rc.bottom) // 2)
-                clicked_btn = True
+                pyautogui.click(center[0], center[1])
+                clicked = True
             except Exception:
-                clicked_btn = False
-        if not clicked_btn:
-            self._moment_click_in_window(edh, 0.5, 0.655)
-        deadline = time.time() + 2.5
-        ph, pd = None, None
-        while time.time() < deadline:
-            ph, pd = self._moment_find_privacy()
-            if pd is not None:
-                break
-            time.sleep(0.25)
+                clicked = False
+        if not clicked:
+            # OCR 兜底：截图只包含可视内容，不会点到折叠区外的按钮
+            clicked = self._moment_click_ocr(edh, ("谁可以看",))
+            if clicked:
+                wxlog.info("朋友圈可见范围：UIA 未命中，按 OCR 可见文字点击「谁可以看」")
+        ph, pd = self._moment_wait_privacy_layer(2.5)
         if pd is None:
-            # 自绘控件/UIA 点击可能没打开弹层：按编辑窗相对位置补点一次
-            wxlog.info("未发现可见范围弹层，按坐标补点「谁可以看」")
-            self._moment_click_in_window(edh, 0.5, 0.655)
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                ph, pd = self._moment_find_privacy()
-                if pd is not None:
-                    break
-                time.sleep(0.25)
+            # 第一次点击可能只把编辑窗激活/聚焦：重新定位后再点一次
+            wxlog.info("未发现可见范围弹层，重新定位「谁可以看」后再点一次")
+            vp = self._moment_editor_viewport(edh)
+            btn, center = self._moment_scroll_into_view(
+                edh, "ButtonControl", "谁可以看", viewport=vp, timeout=1.2
+            )
+            if center is not None:
+                try:
+                    pyautogui.click(center[0], center[1])
+                except Exception:
+                    pass
+            else:
+                self._moment_click_ocr(edh, ("谁可以看",))
+            ph, pd = self._moment_wait_privacy_layer(2.5)
         if pd is None:
             return False, "没有找到可见范围弹层"
         # 选择单选项（UIA 优先，OCR 兜底）
@@ -2671,9 +2825,8 @@ class WeChat(_BaseWeChat):
                 if not ok:
                     self._moment_discard_editor(edh)
                     return WxResponse.failure(f"朋友圈正文写入失败：{reason}", data={"retryable": True, **data})
-                # 设置可见范围（此时最多 3 张图，「谁可以看」在可视区）
-                if used_count >= 4:
-                    self._moment_scroll_editor_down(edh)
+                # 设置可见范围（正文多行/多图时「谁可以看」会被滚出可视区，
+                # _moment_set_privacy 内部会自动滚动到可视区内再点）
                 ok, reason = self._moment_set_privacy(edh, ui_label)
                 if not ok:
                     self._moment_discard_editor(edh)
