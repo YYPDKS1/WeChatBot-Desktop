@@ -102,7 +102,7 @@ class ImageIntentTests(unittest.TestCase):
                 self.assertEqual(req["orientation"], orientation)
         # Group/timestamp envelope is stripped.
         req = imagegen.extract_image_request(
-            "[2026-12-16 Wednesday 10:00:00] [群聊消息-来自群'测试寝室群'-发送者:严培珂]:帮我画一张猫"
+            "[2026-12-16 Wednesday 10:00:00] [群聊消息-来自群'619寝室群'-发送者:严培珂]:帮我画一张猫"
         )
         self.assertEqual(req["prompt"], "猫")
         self.assertTrue(req["raw"].startswith("帮我画一张猫"))

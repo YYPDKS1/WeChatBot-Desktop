@@ -109,19 +109,63 @@ class PhotoRequestTests(unittest.TestCase):
 
     def test_build_photo_prompts(self) -> None:
         req = imagegen.extract_photo_request("我要九宫格，六张风景和三张自拍")
-        prompts = imagegen.build_photo_prompts(req)
+        # 不再内置固定外貌/场景模板：不传 Agent 提示词时只保留空槽位
+        empty = imagegen.build_photo_prompts(req)
+        self.assertEqual(len(empty), 9)
+        self.assertEqual([p["kind"] for p in empty], ["selfie"] * 3 + ["landscape"] * 6)
+        self.assertEqual([p["orientation"] for p in empty], ["portrait"] * 3 + ["landscape"] * 6)
+        self.assertTrue(all(p["prompt"] == "" for p in empty))
+
+        # 只使用 Agent 传进来的提示词（先自拍后风景）
+        agent_prompts = [f"Agent 写的自拍提示词 {i}" for i in range(1, 4)] + [
+            f"Agent 写的风景提示词 {i}" for i in range(1, 7)
+        ]
+        prompts = imagegen.build_photo_prompts(req, agent_prompts)
         self.assertEqual(len(prompts), 9)
         self.assertEqual([p["kind"] for p in prompts], ["selfie"] * 3 + ["landscape"] * 6)
         self.assertEqual([p["orientation"] for p in prompts], ["portrait"] * 3 + ["landscape"] * 6)
+        self.assertEqual([p["prompt"] for p in prompts], agent_prompts)
         for p in prompts:
-            self.assertTrue(p["prompt"])
             self.assertLessEqual(len(p["prompt"]), imagegen.MAX_PROMPT_CHARS)
-            if p["kind"] == "selfie":
-                self.assertIn("黑色长直发", p["prompt"])
-        self.assertEqual(len({p["prompt"] for p in prompts}), 9, "prompts should vary")
-        req = imagegen.extract_photo_request("你的自拍呢")
-        self.assertEqual(len(imagegen.build_photo_prompts(req)), 1)
+            self.assertNotIn("黑色长直发", p["prompt"])
+        # 也兼容 dict 形式
+        dict_prompts = imagegen.build_photo_prompts(
+            {"selfie_count": 1, "landscape_count": 1},
+            [{"prompt": "自定义自拍"}, {"text": "自定义风景"}],
+        )
+        self.assertEqual([p["prompt"] for p in dict_prompts], ["自定义自拍", "自定义风景"])
+        self.assertEqual(len(imagegen.build_photo_prompts(req)), 9)
         self.assertEqual(imagegen.build_photo_prompts(None), [])
+
+    def test_author_photo_prompts_asks_agent_dynamically(self) -> None:
+        from unittest import mock
+        from app import config_store
+
+        config_store.save_config({"DEEPSEEK_API_KEY": "sk-test"})
+        req = imagegen.extract_photo_request("发我两张自拍和一张风景")
+        reply = '["雨夜街头撑伞回眸的竖版自拍", "咖啡馆窗边托腮自拍", "傍晚江边晚霞横版风景"]'
+        with mock.patch("app.ai.chat_once", return_value=reply) as mocked:
+            prompts = imagegen.author_photo_prompts(
+                req, request_text="发我两张自拍和一张风景",
+                role_prompt="你是御姐风格的角色", context_messages=[{"role": "user", "content": "好久不见"}],
+            )
+        self.assertTrue(mocked.called)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual([p["kind"] for p in prompts], ["selfie", "selfie", "landscape"])
+        self.assertEqual([p["orientation"] for p in prompts], ["portrait", "portrait", "landscape"])
+        self.assertEqual(prompts[0]["prompt"], "雨夜街头撑伞回眸的竖版自拍")
+        self.assertEqual(prompts[2]["prompt"], "傍晚江边晚霞横版风景")
+        sent_messages = mocked.call_args.args[0]
+        system_text = sent_messages[0]["content"]
+        self.assertIn("你是御姐风格的角色", system_text)
+        self.assertIn(imagegen.PROMPT_WRITER_RULES, system_text)
+        self.assertNotIn("黑色长直发", system_text)
+
+        # 模型不可用时回退用户原话，不套固定模板
+        with mock.patch("app.ai.chat_once", side_effect=RuntimeError("down")):
+            fallback = imagegen.author_photo_prompts(req, request_text="发我两张自拍和一张风景")
+        self.assertEqual(len(fallback), 3)
+        self.assertTrue(all(p["prompt"] == "发我两张自拍和一张风景" for p in fallback))
 
     def test_ai_image_hint_covers_photos_without_refusal(self) -> None:
         hint = imagegen.auto_image_hint()
@@ -129,7 +173,9 @@ class PhotoRequestTests(unittest.TestCase):
         self.assertIn("发送图片能力", hint)
         self.assertIn("自拍", hint)
         self.assertIn("不要拒绝", hint)
-        self.assertIn("黑色长直发", hint)
+        self.assertIn("自己写", hint)
+        self.assertIn("不要套固定模板", hint)
+        self.assertNotIn("黑色长直发", hint)
 
 
 if __name__ == "__main__":

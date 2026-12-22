@@ -44,7 +44,7 @@ v4.10.0 起，WeChatBot 内置一个「全局 Agent」（`app/wechat_agent.py`�
 | `find_contact` | `keyword` | 按昵称 / 备注 / 微信号 / 群名搜索整个微信的联系人与群，并标明是否在监听列表里 |
 | `send_message` | `chat`、`text` | 给任意联系人或群（或「当前聊天」）发一条文字消息 |
 | `send_voice` | `chat`、`text` | 用本地 Breeze TTS + 当前音色给任意联系人或群发一条语音消息 |
-| `send_image` | `chat`、`prompt` / `image` | 给任意聊天发图片：传 `prompt` 用 ComfyUI 生成新图（横图）；传 `image` 发当前聊天工作区里已有的图片（相对路径，如 `images/xxx.png`）；都不传则发工作区最近一张图片 |
+| `send_image` | `chat`、`prompt` / `image` | 给任意聊天发图片：传 `prompt` 时按**模型自己撰写的完整提示词**用 ComfyUI 生成新图（横图，不再套固定模板）；传 `image` 发当前聊天工作区里已有的图片（相对路径，如 `images/xxx.png`）；都不传则发工作区最近一张图片 |
 | `post_moment` | `text` / `count` / `privacy` / `fresh` | 发一条朋友圈：`text` 留空则自动生成；`count=0` 纯文字（不带图）、`1` 单图（默认）、`9` 九宫格；`fresh=true` 全部重新生成、不复用旧图；`privacy` 公开 / 仅自己可见 |
 | `get_moments` | `contact` / `limit` | 查看某人（留空为自己）最近的朋友圈 |
 | `get_moment_interactions` | `unread_only` / `limit` | 查看别人对我朋友圈的点赞和评论 |
@@ -64,7 +64,7 @@ v4.10.0 起，WeChatBot 内置一个「全局 Agent」（`app/wechat_agent.py`�
 
 - **发朋友圈**：`post_moment` 复用 `_wechat_agent_post_moment` → `_moments_generate_text` / `_select_moments_assets` / `_moments_publish`；不再自动把单图升级成九宫格，完全按模型传的 `count`（0/1/9）与 `fresh` 执行；`fresh=True` 时 `_select_moments_assets(reuse_existing=False)` 会忽略工作区旧照片全部重新生成；会登记 `global_brain_api.begin_action("moments", …)` 并写 `moments_state.json`。
 - **发语音**：`send_voice` 走 `voice.send_voice_text(chat_name, text, settings=voice.get_voice_settings())`，与普通语音消息共用音色与 Breeze 设置。
-- **生成图片**：`send_image(prompt=…)` 走既有 `app/imagegen.py` 的 `imagegen.generate_image(prompt, workspace, orientation="landscape")`。
+- **生成图片**：`send_image(prompt=…)` 走既有 `app/imagegen.py` 的 `imagegen.generate_image(prompt, workspace, orientation="landscape", enhance=False)`——`prompt` 由模型在调用工具前按用户要求、角色设定和聊天上下文自己写成完整画面提示词（主体、外貌/动作、场景、构图、光线、风格），生成时不再二次套固定润色模板；朋友圈配图/补拍的提示词也由 Agent 现写。
 - **记忆**：`remember_fact` 写入全局记忆 `global_memory.json`（`source='wechat-agent'`）。
 - **上下文**：任务完成后的摘要会写入发起会话的上下文（`_store_context_round`，标记路径用 `_replace_last_assistant_context`）与全局大脑（`_brain_note_assistant`）。
 - **推理等级**：全局 Agent 请求会带上「设置 → 模型 → 推理等级」（`REASONING_EFFORT`）的设置。
@@ -80,3 +80,4 @@ v4.10.0 起，WeChatBot 内置一个「全局 Agent」（`app/wechat_agent.py`�
 
 - 4.10.0：新增全局 Agent（`app/wechat_agent.py`）与 `bot.py` 集成；12 个工具；`/全局`、`/转告` 等命令与自然语言启发式；`[全局: 任务]` 标记执行。
 - 4.10.0 更新：取消监听列表发送白名单与发送/工具调用/轮数上限；朋友圈完全交由 Agent 决定（支持 `count=0` 纯文字、`fresh=true` 重新生成不复用旧图）；模型卡片新增「推理等级」选择。
+- 4.10.1 更新：图像生成提示词交给 Agent 自己写（移除固定自拍外貌/场景模板，`send_image` 直接用模型写的 `prompt` 生成）。

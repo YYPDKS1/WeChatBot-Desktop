@@ -13,7 +13,7 @@
 | Z-Image VAE | `vae/ae.safetensors` |
 | SeedVR2 7B 模型 | `diffusion_models/seedvr2_7b_int8_convrot.safetensors`（7.76GB） |
 | SeedVR2 VAE | `vae/seedvr2_ema_vae_fp16.safetensors` |
-| 模型根目录 | `%USERPROFILE%\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models` |
+| 模型根目录 | `C:\Users\Administrator\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models` |
 
 实测耗时（RTX 2070 SUPER 8GB）：Z-Image-Turbo 720P 约 21–40 秒（首次/冷启动更久），SeedVR2 7B 超分到 2K 约 18 秒；整个链路约 39–60 秒。输出 2560×1440 PNG 约 5MB。
 
@@ -51,7 +51,7 @@ LoadImage → ResizeImageMaskNode(scale by multiplier=2.0, lanczos)
   - AI 自动配图：`auto_image_enabled`、`auto_image_hint`、`split_image_markers`
   - ComfyUI 客户端：`check_comfy`、`_submit_and_wait`、`_upload_image`、`_download_image`、`generate_image`
   - 工作流：`_zimage_workflow`、`_seedvr2_workflow`
-  - 提示词润色：`enhance_prompt`、`should_enhance_prompt`（DeepSeek 可选）
+  - 提示词：`enhance_prompt`、`author_photo_prompts`、`should_enhance_prompt`（由接入的对话模型结合角色设定与聊天上下文自己写完整提示词，不再使用固定模板；无 Key 时回退原请求）
   - 图片保存：`<聊天工作区>/images/画图_YYYYMMDD_HHMMSS_<seed4>.png`（字体、尺寸、文件均在本地）
 - `bot.py`
   - `/画图` 等命令、自然语言画图、AI `[画图: ...]` 标记、图片发送（`wx.SendFiles`，PNG 为微信图片消息）
@@ -72,7 +72,7 @@ LoadImage → ResizeImageMaskNode(scale by multiplier=2.0, lanczos)
 - 自然语言：命中“画/生成/做/来 + 一张/一幅 + 画面/图片/海报/壁纸/头像/插画/照片/表情包/logo 等”或“画一张猫”“来张赛博朋克图”等；不命中“你会画图吗 / 怎么画图 / 图片识别 / 发个表情包 / 这张图 / 生成表格周报”等。
 - 群聊：显式 `/画图` 命令绕过 @/关键词/回复概率（与 `/工作` 一致）；自然语言画图请求仍遵守群聊触发规则。
 - 流程：快速检查 ComfyUI → 发“好，正在画，稍等一会儿～” → 生成 720P → SeedVR2 2K → 发“画好了，2K 图片发给你。” → `wx.SendFiles` 发送 PNG（微信显示为图片消息）。失败时发送“图片生成失败：原因”；不阻塞其他逻辑。
-- AI 自动配图：当 `IMAGE_GEN_AUTO=True` 时，普通聊天的系统提示会告诉 DeepSeek 可在需要配图时单独一行输出 `[画图: 具体描述]`；收到回复后系统移除标记、发送正文，再生成并发送图片（最多 2 张）。标记不会进入聊天上下文。
+- AI 自动配图：当 `IMAGE_GEN_AUTO=True` 时，普通聊天的系统提示要求接入模型自己结合角色设定与聊天上下文写 `[画图: 具体描述]` 提示词（不要套固定模板）；收到回复后系统移除标记、发送正文，再把 Agent 写好的描述直接生成并发送图片（最多 2 张）。`/画图`、自然语言画图与照片请求同样由 Agent 自己写提示词；标记不会进入聊天上下文。
 - 每次生图结果会写入一轮聊天上下文（用户请求 + 画好了说明/图片路径），方便后续“再画一张”等对话。
 - 图片同时保存在该聊天的工作区 `images/`，可用 `/工作区` 查看、`/发文件 images/xxx.png` 重发。
 
@@ -95,7 +95,7 @@ LoadImage → ResizeImageMaskNode(scale by multiplier=2.0, lanczos)
 - Z-Image Turbo 模型（默认 `z_image_turbo_bf16.safetensors`）
 - SeedVR2 7B 超分模型（默认 `seedvr2_7b_int8_convrot.safetensors`）
 - AI 聊天可自动配图（默认开）
-- 用 DeepSeek 润色画面描述（默认开；无 Key 自动跳过）
+- 由接入模型写画面提示词（默认开；无 Key 自动跳过）
 - 单阶段超时（默认 600 秒）
 - **测试 ComfyUI**：检查连通性、版本、GPU 与五个模型是否齐全（不生成图片）
 
@@ -103,7 +103,7 @@ LoadImage → ResizeImageMaskNode(scale by multiplier=2.0, lanczos)
 
 ## 6. 测试
 
-- `tests/test_imagegen.py`（11 项）：命令/自然语言/提示词提取/画幅、标记解析、配置字段、ComfyUI 检测、mock 工作流（横/竖/方）、错误/缺失模型/超时/ComfyUI 离线、提示词润色与回退
+- `tests/test_imagegen.py`（11 项）：命令/自然语言/提示词提取/画幅、标记解析、配置字段、ComfyUI 检测、mock 工作流（横/竖/方）、错误/缺失模型/超时/ComfyUI 离线、Agent 提示词扩写与回退
 - `tests/mock_comfyui.py`：本地 mock ComfyUI（无 GPU），模拟 `/prompt`、`/history`、`/upload/image`、`/view`、`/object_info`，生成真实可解码 PNG
 - `tests/test_workspaces.py`：Agent `generate_image` 工具调用与自动回传
 - 真实 ComfyUI 实测：`app.imagegen.generate_image` 生成 1280×720 → 2560×1440 PNG（见验收记录）

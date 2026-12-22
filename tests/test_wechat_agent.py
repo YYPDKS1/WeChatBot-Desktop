@@ -532,6 +532,9 @@ class AgentLoopTests(AgentTestCase):
         self.assertTrue({"list_chats", "get_chat_history", "find_contact", "send_message", "send_voice",
                          "send_image", "post_moment", "get_moments", "get_moment_interactions",
                          "start_voice_call", "accept_friend_requests", "remember_fact"} <= tool_names)
+        send_image_spec = next(t["function"] for t in req["tools"] if t["function"]["name"] == "send_image")
+        self.assertIn("自己写成完整画面提示词", send_image_spec["description"])
+        self.assertIn("不要套固定模板", send_image_spec["parameters"]["properties"]["prompt"]["description"])
         roles = [m["role"] for m in server.requests[1]["messages"]]
         self.assertEqual(roles[:4], ["system", "user", "assistant", "user"])
         self.assertIn("tool", roles)
@@ -649,6 +652,8 @@ class AgentLoopTests(AgentTestCase):
         self.assertIn("没有发送次数、工具调用次数或轮数上限", sys_prompt)
         self.assertIn("count=0", sys_prompt)
         self.assertIn("fresh=true", sys_prompt)
+        self.assertIn("自己写成完整画面提示词", sys_prompt)
+        self.assertIn("不要套固定模板", sys_prompt)
         self.assertNotIn("只能对「监听列表」", sys_prompt)
         self.assertNotIn("总数不超过", sys_prompt)
 

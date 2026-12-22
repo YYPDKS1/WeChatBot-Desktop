@@ -911,14 +911,16 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "send_image",
         "description": (
-            "给指定聊天发送一张图片。传 prompt 则按描述生成新图（ComfyUI）后发送；传 image 则发当前聊天工作区里已有的图片"
+            "给指定聊天发送一张图片。传 prompt 则按你写的提示词生成新图（ComfyUI）后发送；传 image 则发当前聊天工作区里已有的图片"
             "（填相对路径，如 images/xxx.png）；都不传则发送当前聊天工作区里最近的一张图片。"
+            "需要生成新图时，prompt 必须由你根据用户要求、角色设定和聊天上下文自己写成完整画面提示词"
+            "（主体、外貌/动作、场景、构图、光线、风格），不要只复述用户原话，也不要套固定模板。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "chat": {"type": "string", "description": "目标联系人/群名，或「当前聊天」"},
-                "prompt": {"type": "string", "description": "可选：要生成的新图片的画面描述"},
+                "prompt": {"type": "string", "description": "生成新图时必填：由你亲自撰写的完整画面提示词；不要只复述用户原话，不要套固定模板"},
                 "image": {"type": "string", "description": "可选：当前聊天工作区里的图片相对路径"},
             },
             "required": ["chat"],
@@ -1128,7 +1130,8 @@ def _build_system_prompt(gateway: WeChatGateway, chat_name: str, role_prompt: st
         "用你自己的口吻表达，不要机械复述“用户让我告诉你”。\n"
         "3. 用户说“发语音/语音告诉他”时用 send_voice；说“发图片/发张图/把刚才那张图/照片发给他”时用 send_image"
         "（当前聊天工作区已有图片就直接复用：image 留空会发最近一张，也可传 image 相对路径；"
-        "用户要新图或没有可用图片时传 prompt 现场生成）。\n"
+        "用户要新图或没有可用图片时传 prompt 现场生成——prompt 必须由你根据用户要求、角色设定和聊天上下文"
+        "自己写成完整画面提示词：主体、外貌/动作、场景、构图、光线、风格；不要只复述用户原话，也不要套固定模板）。\n"
         "4. 用户让你发朋友圈时用 post_moment：text 传用户指定的文案（没指定就留空让系统自动写）；"
         "用户说纯文字/纯文本/不要配图/不要带图片时 count=0（纯文字，不带图片）；"
         "用户说九宫格/九张图或上下文明确约定九宫格时 count=9，否则 count=1；"

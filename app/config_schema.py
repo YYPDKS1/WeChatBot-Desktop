@@ -258,7 +258,7 @@ GROUPS: tuple[FieldGroup, ...] = (
             Field("IMAGE_GEN_MODEL", "Z-Image Turbo 模型", "str", "z_image_turbo_bf16.safetensors", group="imagegen", hint="ComfyUI 的 diffusion_models 目录中的文件名（默认 z_image_turbo_bf16.safetensors）"),
             Field("IMAGE_GEN_UPSCALE_MODEL", "SeedVR2 7B 超分模型", "str", "seedvr2_7b_int8_convrot.safetensors", group="imagegen", hint="ComfyUI 的 diffusion_models 目录中的文件名（默认 seedvr2_7b_int8_convrot.safetensors）"),
             Field("IMAGE_GEN_AUTO", "AI 聊天可自动配图", "bool", True, group="imagegen", hint="开启后 AI 认为需要图片时可在回复里用 [画图: 画面描述] 触发一次生成并发送"),
-            Field("IMAGE_GEN_ENHANCE_PROMPT", "用 DeepSeek 润色画面描述", "bool", True, group="imagegen", hint="短描述或引用对话上下文时，先让 DeepSeek 扩写成具体画面提示词；无 Key 时自动跳过"),
+            Field("IMAGE_GEN_ENHANCE_PROMPT", "由接入模型写画面提示词", "bool", True, group="imagegen", hint="短描述或引用对话上下文时，先让接入的 Agent 结合角色设定与聊天自己写成具体画面提示词；无 Key 时自动跳过"),
             Field("IMAGE_GEN_TIMEOUT", "单阶段超时（秒）", "int", 600, group="imagegen", min=60, max=1800, step=30, hint="Z-Image 生成与 SeedVR2 超分各自的等待上限；本机实测合计约 40-70 秒"),
         ),
     ),

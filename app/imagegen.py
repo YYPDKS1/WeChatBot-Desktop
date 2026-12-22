@@ -69,19 +69,21 @@ IMAGE_CMD_USAGE = (
 AI_IMAGE_HINT = (
     "\n\n【发送图片能力】系统可以在你的回复发送后自动生成并发送图片（本地 Z-Image-Turbo 生成 720P，"
     "SeedVR2 7B 超分到 2K）。当对方要你的自拍、照片、风景照、九宫格，或让你用 AI 生成照片时，"
-    "不要拒绝、不要用“拍不好/删了/再等等/我自己的样子不想让别人生成”拖延；直接按对方要求拍/生成并发过去。"
-    "在回复末尾单独一行写：[画图: 具体画面描述]（一次最多两行，每行一个描述）。描述要具体：主体、外貌/动作、场景、构图、光线、风格；"
-    "不要要求文字、水印、logo。自拍请保持与之前照片一致：21岁中国女生，黑色长直发，冷白肤色，清秀柔和，米白色针织开衫，低饱和胶片质感。"
+    "不要拒绝、不要用“拍不好/删了/再等等/我自己的样子不想让别人生成”拖延；直接按对方要求自己写好画面提示词并发过去。"
+    "在回复末尾单独一行写：[画图: 具体画面描述]（一次最多两行，每行一个描述）。"
+    "画面提示词必须由你自己写，不要套固定模板：结合你的角色设定、你们的聊天和之前发过的照片保持一致，"
+    "写清主体、外貌/穿搭、动作、场景、构图、光线、风格；不要要求文字、水印、logo。"
     "如果对方一次要很多张（例如九宫格），你只需自然回应（如“好，等我拍好发你”），系统会按数量处理，不要拒绝或解释限制；"
     "普通聊天不要添加标记。系统会自动把图片发给用户，你不需要声称已经发送。"
 )
 
-AUTO_IMAGE_SYSTEM_PROMPT = (
-    "你是 Z-Image-Turbo 的文生图提示词专家。请把用户的画图请求（可结合最近对话上下文）改写成一段"
-    "具体、可直接用于图像生成的画面描述。要求：主体明确、外貌与动作具体、场景和构图清晰、光线氛围自然、"
-    "风格统一；保留用户指定的风格/画幅/视角/文字以外的所有要求；不要添加用户没有要求的人物或品牌；"
-    "不要要求在画面中出现文字、字幕、水印或 logo；不要输出解释、引号或 Markdown。只输出提示词本身，"
-    "长度 40–160 字，使用与用户请求相同的语言（中文请求用中文，英文请求用英文）。"
+# 只约束输出格式，不包含任何固定的画面/人物描述；画面内容由 Agent 结合角色与上下文自己写。
+PROMPT_WRITER_RULES = (
+    "你现在要调用本地图像生成功能。请由你自己写出这次要交给文生图模型的画面提示词，不要套固定模板或照搬套话；"
+    "结合你的角色设定、最近聊天、用户这次的要求和之前发过的照片来写。"
+    "每张图都要具体描述主体、外貌/穿搭、动作、场景、构图、光线、风格；多张时每张场景/构图/动作不同但角色外观保持一致。"
+    "不要要求在画面中出现文字、字幕、水印或 logo。"
+    "只输出一个 JSON 字符串数组（不要解释、不要 Markdown），数组长度必须等于要求张数，每项是一条完整提示词。"
 )
 
 
@@ -347,40 +349,8 @@ _PHOTO_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
 _PHOTO_CNT_RE = r"(?:\d+|[一二两三四五六七八九十]|几)"
 PHOTO_MAX_TOTAL = 9
 
-# Appearance of the account's persona as already sent to contact 2 (black long hair,
-# cream knit, film look). Kept identical across generated selfies for continuity.
-PHOTO_LOOK = (
-    "21岁的中国女生林知夏，黑色长直发自然披落，冷白肤色，清秀柔和的鹅蛋脸，淡妆，"
-    "穿米白色针织开衫，真实生活照，低饱和胶片质感，自然光，真实皮肤质感"
-)
-PHOTO_SELFIE_SCENES = [
-    "自拍，傍晚海边的礁石旁，半身近景，微微侧头看向镜头，嘴角轻轻弯起，海风吹起几缕头发，"
-    "背景是橙粉色晚霞和深蓝海面，手臂伸出画面边缘的自拍视角，构图自然，真实照片",
-    "自拍，室内窗边，黄昏暖光，她靠近镜头安静地看着镜头，带一点不习惯镜头的羞怯，"
-    "背景有窗台、一杯热茶、翻开的书和一台旧胶片相机，俯拍自拍视角，半身，真实照片",
-    "自拍，夜晚安静的老街路灯下，黑色长发被晚风轻轻吹起，手里拿着复古胶片相机，"
-    "看向镜头轻轻笑了一下，背景是湿润路面和模糊的暖色路灯光斑，近景，真实照片",
-    "自拍，清晨宿舍阳台边，阳光很淡，头发松松扎起，穿浅色针织开衫，手里端着一杯热水，"
-    "看向镜头安静地笑，背景是晾着的衬衫和远处的树影，真实生活照，半身",
-    "自拍，校园林荫道上，午后树影斑驳，黑色长发披肩，怀里抱着胶片相机，"
-    "微微低头看镜头，有点不好意思，背景是梧桐树和远处的教学楼，低饱和胶片感，半身",
-    "自拍，海边日落时，海风吹起长发，侧过脸回眸看向镜头，手里举着旧胶片相机，"
-    "背景是金色海面和橙色天空，近景，真实照片",
-]
-PHOTO_LANDSCAPE_SCENES = [
-    "清晨薄雾笼罩的海边，退潮后的湿润沙滩与远处黑色礁石，浅蓝色天空和柔和晨光，"
-    "海面平静，画面里没有行人，低饱和胶片摄影，安静空旷，横构图",
-    "傍晚雨后的老城区小巷，湿润石板路映着暖黄路灯和旧店铺的微光，路边停着一辆旧自行车，"
-    "屋檐还在滴水，没有行人，低饱和胶片颗粒，安静的生活感，横构图",
-    "胶片摄影教室的一角，木质长桌上摆着复古胶片相机、几卷胶卷、刚冲洗出来的黑白照片和一台旧放大机，"
-    "午后阳光透过百叶窗洒下条纹光影，空气里有细小尘埃，胶片色调，横构图",
-    "傍晚城市旧楼天台，远处楼群剪影和橙粉色晚霞，近处栏杆旁放着一台旧胶片相机和一杯外带咖啡，"
-    "暮色温柔，低饱和胶片质感，横构图",
-    "傍晚的海边，天空呈深蓝与橙粉渐变，海面平静泛着微光，远处有低矮礁石和几盏初亮的路灯，"
-    "画面安静空旷，胶片质感，柔和自然光，横构图",
-    "秋天的校园小路，两旁是金黄的梧桐树，地上落了一层叶子，傍晚的斜阳把树影拉得很长，"
-    "远处有旧教学楼的一角，没有行人，低饱和胶片摄影，安静，横构图",
-]
+# 4.6.1 photo / selfie request recognition. 画面提示词不再使用固定人物外貌或
+# 预设场景模板，统一由 Agent（接入的对话模型）结合角色设定与聊天上下文自己写。
 
 
 def _photo_count_before(s: str, nouns: str) -> int:
@@ -487,22 +457,39 @@ def is_photo_request(text: str) -> bool:
     return extract_photo_request(text) is not None
 
 
-def build_photo_prompts(req: dict[str, Any] | None, look: str | None = None) -> list[dict[str, Any]]:
-    """Turn a parsed photo request into concrete image prompts (selfies first)."""
+def build_photo_prompts(req: dict[str, Any] | None, prompts: Iterable[Any] | None = None) -> list[dict[str, Any]]:
+    """Assemble photo slots from Agent-written prompts (selfies first).
+
+    ``prompts`` 必须是 Agent 自己写的提示词（字符串或含 ``prompt`` 的 dict）。
+    本函数不再内置任何固定外貌或场景模板；未提供时 ``prompt`` 为空，由调用方
+    通过 :func:`author_photo_prompts` 让 Agent 现写。
+    """
     if not isinstance(req, dict):
         return []
-    look_text = str(look or PHOTO_LOOK).strip()
+    items = list(prompts or [])
+    idx = 0
     out: list[dict[str, Any]] = []
     sc = max(0, int(req.get("selfie_count") or 0))
     lc = max(0, int(req.get("landscape_count") or 0))
+
+    def _next_prompt() -> str:
+        nonlocal idx
+        if idx >= len(items):
+            return ""
+        item = items[idx]
+        idx += 1
+        if isinstance(item, dict):
+            text = str(item.get("prompt") or item.get("text") or "").strip()
+        else:
+            text = str(item or "").strip()
+        return text[:MAX_PROMPT_CHARS].rstrip(" ，,。；;")
+
     for i in range(sc):
-        scene = PHOTO_SELFIE_SCENES[i % len(PHOTO_SELFIE_SCENES)]
         out.append({"kind": "selfie", "label": f"自拍{i + 1}", "orientation": "portrait",
-                    "prompt": f"{look_text}。{scene}"})
+                    "prompt": _next_prompt()})
     for i in range(lc):
-        scene = PHOTO_LANDSCAPE_SCENES[i % len(PHOTO_LANDSCAPE_SCENES)]
         out.append({"kind": "landscape", "label": f"风景{i + 1}", "orientation": "landscape",
-                    "prompt": scene})
+                    "prompt": _next_prompt()})
     return out
 
 
@@ -1032,14 +1019,94 @@ def _chat_context_text(context_messages: Iterable[dict[str, Any]] | None) -> str
     return "\n".join(rows)[-2500:]
 
 
+def _clean_prompt_text(value: Any) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"^```(?:text|json)?\s*|\s*```$", "", text, flags=re.I).strip()
+    text = re.sub(r"^\s*(?:[-*•]|\d+[.、)])\s*", "", text).strip()
+    text = re.sub(r"^(?:提示词|prompt|画面描述)\s*[:：]\s*", "", text, flags=re.I).strip().strip('"“”\'')
+    text = re.sub(r"\s+", " ", text).strip(" ，,。；;")
+    if len(text) > MAX_PROMPT_CHARS:
+        text = text[:MAX_PROMPT_CHARS].rstrip(" ，,。；;")
+    return text
+
+
+def _parse_prompt_array(raw: Any, count: int) -> list[str]:
+    """Parse Agent output (JSON array or plain lines) into clean prompts."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        fenced = re.sub(r"^```(?:text|json)?\s*|\s*```$", "", text, flags=re.I).strip()
+        data = json.loads(fenced)
+        if isinstance(data, dict):
+            data = data.get("prompts") or data.get("prompt") or data.get("items") or []
+        if isinstance(data, list):
+            out = []
+            for item in data:
+                if isinstance(item, dict):
+                    val = item.get("prompt") or item.get("text") or item.get("description") or ""
+                else:
+                    val = item
+                cleaned = _clean_prompt_text(val)
+                if cleaned:
+                    out.append(cleaned)
+            if out:
+                return out[:max(1, int(count))]
+    except Exception:
+        pass
+    # 非 JSON：按行拆；单条纯文本回复保留整段
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) == 1 and int(count) <= 1:
+        cleaned = _clean_prompt_text(lines[0])
+        return [cleaned] if cleaned else []
+    out = []
+    for ln in lines:
+        cleaned = _clean_prompt_text(ln)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out[:max(1, int(count))]
+
+
+def _ask_agent_for_prompts(
+    user_content: str,
+    *,
+    count: int,
+    role_prompt: str = "",
+    timeout: float = 25.0,
+    max_tokens: int = 900,
+) -> list[str]:
+    """Ask the configured chat Agent to write image prompts itself."""
+    try:
+        settings = get_model_settings("chat")
+    except Exception:
+        return []
+    if not str(settings.get("api_key") or "").strip():
+        return []
+    from app import ai  # lazy import to avoid import cycles
+
+    role = str(role_prompt or "").strip()
+    system = ((role[:4000] + "\n\n") if role else "") + PROMPT_WRITER_RULES
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": str(user_content or "").strip()},
+    ]
+    try:
+        reply = ai.chat_once(messages, settings, temperature=0.85, max_tokens=max_tokens, timeout=timeout, thinking=False)
+    except Exception as exc:
+        logger.warning("Agent 撰写图像提示词失败：%s", exc)
+        return []
+    return _parse_prompt_array(reply, count)
+
+
 def enhance_prompt(
     request: str,
     context_messages: Iterable[dict[str, Any]] | None = None,
     *,
     orientation: str = "landscape",
     timeout: float = 25.0,
+    role_prompt: str = "",
 ) -> tuple[str, bool]:
-    """Use DeepSeek to turn a request + chat context into a visual prompt.
+    """Let the chat Agent write a visual prompt from the request + context.
 
     Returns ``(prompt, enhanced)``.  Never raises: falls back to the cleaned
     request when no key is configured or the API fails.
@@ -1047,37 +1114,71 @@ def enhance_prompt(
     request = str(request or "").strip()
     if not request or not enhance_prompt_enabled():
         return request, False
-    try:
-        settings = get_model_settings("chat")
-    except Exception:
-        return request, False
-    if not str(settings.get("api_key") or "").strip():
-        return request, False
-    from app import ai  # lazy import to avoid import cycles
-
     context = _chat_context_text(context_messages)
     aspect = {"landscape": "横版 16:9", "portrait": "竖版 9:16", "square": "方形 1:1"}.get(orientation, "横版 16:9")
-    user_lines = [f"用户请求：{request}", f"画幅：{aspect}"]
-    if context:
-        user_lines.append("最近对话（仅作画面/氛围参考，不要照搬无关内容）：\n" + context)
-    messages = [
-        {"role": "system", "content": AUTO_IMAGE_SYSTEM_PROMPT},
-        {"role": "user", "content": "\n\n".join(user_lines)},
+    user_lines = [
+        f"用户请求：{request}",
+        f"画幅：{aspect}",
+        "只需要 1 张图，请输出恰好 1 条提示词。",
     ]
-    try:
-        reply = ai.chat_once(messages, settings, temperature=0.75, max_tokens=360, timeout=timeout, thinking=False)
-    except Exception as exc:
-        logger.warning("图像提示词润色失败，使用原始描述：%s", exc)
+    if context:
+        user_lines.append("最近对话（作为角色、外观、场景和氛围参考）：\n" + context)
+    prompts = _ask_agent_for_prompts(
+        "\n\n".join(user_lines), count=1, role_prompt=role_prompt, timeout=timeout, max_tokens=360,
+    )
+    if not prompts:
         return request, False
-    cleaned = str(reply or "").strip()
-    cleaned = re.sub(r"^```(?:text)?\s*|\s*```$", "", cleaned, flags=re.I).strip()
-    cleaned = re.sub(r"^(?:提示词|prompt|画面描述)\s*[:：]\s*", "", cleaned, flags=re.I).strip().strip('"“”\'')
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，,。；;")
+    cleaned = prompts[0]
     if len(cleaned) < 6:
         return request, False
-    if len(cleaned) > MAX_PROMPT_CHARS:
-        cleaned = cleaned[:MAX_PROMPT_CHARS].rstrip(" ，,。；;")
     return cleaned, True
+
+
+def author_photo_prompts(
+    req: dict[str, Any] | None,
+    *,
+    request_text: str = "",
+    context_messages: Iterable[dict[str, Any]] | None = None,
+    role_prompt: str = "",
+    timeout: float = 25.0,
+) -> list[dict[str, Any]]:
+    """Have the Agent write all photo prompts for a selfie/landscape request.
+
+    No fixed persona look or preset scene list is used; if the model is not
+    configured/unavailable, falls back to the user's own request text.
+    """
+    if not isinstance(req, dict):
+        return []
+    sc = max(0, int(req.get("selfie_count") or 0))
+    lc = max(0, int(req.get("landscape_count") or 0))
+    total = sc + lc
+    if total <= 0:
+        return []
+    request_text = str(request_text or "").strip()
+    context = _chat_context_text(context_messages)
+    parts = sc and lc
+    count_desc = []
+    if sc:
+        count_desc.append(f"{sc} 张自拍（竖版 9:16）")
+    if lc:
+        count_desc.append(f"{lc} 张风景（横版 16:9）")
+    user_lines = [
+        f"用户这次的消息/要求：{request_text or '按最近聊天里的要求发照片'}",
+        "需要生成 " + "、".join(count_desc) + f"，共 {total} 张；按先自拍后风景的顺序输出恰好 {total} 条提示词。",
+    ]
+    if parts:
+        user_lines.append("自拍和风景都要由你根据角色与场景分别写，保持人物外观前后一致。")
+    if context:
+        user_lines.append("最近对话（作为角色、外观、场景和氛围参考）：\n" + context)
+    prompts = _ask_agent_for_prompts(
+        "\n\n".join(user_lines), count=total, role_prompt=role_prompt, timeout=timeout, max_tokens=160 * total,
+    )
+    if not prompts:
+        fallback = request_text or "根据角色设定和当前聊天场景自然地拍一张照片"
+        prompts = [fallback] * total
+    while len(prompts) < total:
+        prompts.append(prompts[len(prompts) % max(1, len(prompts))])
+    return build_photo_prompts(req, prompts[:total])
 
 
 def should_enhance_prompt(prompt: str, raw_request: str = "") -> bool:
@@ -1121,6 +1222,7 @@ def generate_image(
     enhance: bool | None = None,
     context_messages: Iterable[dict[str, Any]] | None = None,
     request_text: str = "",
+    role_prompt: str = "",
     on_stage: Callable[[str], None] | None = None,
     keep_source: bool = False,
     cancel_check: Callable[[], bool] | None = None,
@@ -1181,6 +1283,7 @@ def generate_image(
             raw_prompt,
             context_messages,
             orientation=orientation,
+            role_prompt=role_prompt,
         )
         _check_cancel(cancel_check)
 

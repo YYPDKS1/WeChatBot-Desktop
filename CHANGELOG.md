@@ -11,8 +11,9 @@
 - **全局 Agent 全面放开，不再限制**：移除监听列表发送白名单（任意联系人或群都能发文字 / 语音 / 图片、打语音电话；`list_chats` 默认列出全部最近会话，`_resolve_target` 支持在整个微信通讯录与群聊里精确 / 模糊匹配）；移除 12 次发送、40 次工具调用、8 轮上限，`DEFAULT_MAX_ROUNDS=0` 由模型自己决定何时结束。请仅在本人有权控制的账号上使用，并在设置中谨慎开启自动接听/自动通过好友等高影响能力。
 - **朋友圈完全交给 Agent 自己判断**：说「纯文本朋友圈 / 不要带图片」时不再被硬编码成「发九宫格」；`post_moment` 新增 `count=0`（纯文字）与 `fresh=true`（全部重新生成、不复用旧图），`_select_moments_assets(reuse_existing=False)` 忽略旧照片，不再自动把单图升级为九宫格；旧 `_handle_global_brain_action` 识别到朋友圈请求后转交全局 Agent。
 - **模型「推理等级」**：`REASONING_EFFORT`（自动 / 关闭 / 低 / 中 / 高，默认自动，设置 → 模型 → 对话模型卡片可见）；DeepSeek 官方映射为 `thinking` 开关，其他 OpenAI 兼容服务商发送 `reasoning_effort`（low / medium / high；关闭为 none；自动不发送）；主对话、AI 助手、全局 Agent、工作区 Agent 均已带入。
+- **图像提示词交给 Agent 自己写**：移除固定自拍外貌（`PHOTO_LOOK`）与 12 个预设场景模板、`AUTO_IMAGE_SYSTEM_PROMPT`；`AI_IMAGE_HINT` 要求接入模型结合角色设定、聊天上下文与之前照片自己写 `[画图: ...]` 提示词；新增 `author_photo_prompts()` 让对话模型按数量一次输出全部照片提示词（自拍竖版在前、风景横版在后），`build_photo_prompts(req, prompts)` 只做槽位组装不再生成固定模板；`/画图`、自然语言画图、AI `[画图]` 标记、照片/九宫格、朋友圈补拍与全局 Agent `send_image(prompt=...)` 全部使用 Agent 写出的提示词（后两者不再二次润色）；无 Key/失败时回退用户原话。设置文案更新为「由接入模型写画面提示词」。
 - **4.10.1 修复保留**：朋友圈「没有找到可见范围弹层」——先滚动编辑窗把「谁可以看」滚进可视区再点，UIA 未命中时只按 OCR 可见文字点击；9 图 + 115 字长文案 dry-run 公开/仅自己可见均通过（草稿丢弃）。
-- **测试**：新增 `tests/test_moments_privacy.py` 13 项，全量 **502 项通过**；另验证任意联系人/群、无发送/工具/轮数上限、`count=0` 纯文字、`fresh=true` 全重新生成、推理等级请求透传。
+- **测试**：新增/更新 `tests/test_photo_requests.py`（Agent 提示词槽位、动态撰写与回退、不套固定模板）与 `tests/test_wechat_agent.py`（`send_image` 提示词由模型自写）；全量 **503 项通过**；另验证任意联系人/群、无发送/工具/轮数上限、`count=0` 纯文字、`fresh=true` 全重新生成、推理等级请求透传。
 - 4.10.0 的全局 Agent、设置三模式、多服务商 / 自动获取模型列表、音色预设全部保留；版本 4.10.2。
 
 ## v4.10.1 (2026年12月22日)

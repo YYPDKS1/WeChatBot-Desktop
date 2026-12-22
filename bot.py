@@ -4654,7 +4654,8 @@ def _wechat_agent_gateway(user_id, *, listen_names=None, workspace=None):
         return {'ok': True, 'added': len(added or [])}
 
     def _generate_image(prompt, ws):
-        return imagegen.generate_image(prompt, ws, orientation='landscape')
+        # prompt 是全局 Agent 自己写好的完整提示词，直接生成，不再套固定润色模板
+        return imagegen.generate_image(prompt, ws, orientation='landscape', enhance=False, request_text=prompt)
 
     return wechat_agent.WeChatGateway(
         wx_obj,
@@ -4964,12 +4965,17 @@ def _handle_image_message(user_id, sender_name, username, merged_message):
         logger.info(f"画图阶段 - 用户 '{user_id}': {message}")
 
     try:
+        role_prompt = get_user_prompt(user_id) or ''
+    except Exception:
+        role_prompt = ''
+    try:
         result = imagegen.generate_image(
             prompt,
             ws,
             orientation=orientation,
             context_messages=history,
             request_text=cleaned,
+            role_prompt=role_prompt,
             on_stage=_on_stage,
         )
     except imagegen.ImageGenError as e:
@@ -5012,29 +5018,26 @@ def _handle_image_message(user_id, sender_name, username, merged_message):
 
 
 def _handle_photo_request(user_id, sender_name, username, merged_message, photo_req, started):
-    """4.6.1: 处理“发我自拍/照片/风景照/九宫格”请求。
+    """处理“发我自拍/照片/风景照/九宫格”请求。
 
-    与普通画图不同：这是明确的“要她的照片”，不再交给 AI 自由发挥（模型会入戏拒绝/拖延），
-    而是按数量生成：自拍用固定外貌（与之前发给 2 的照片一致）+ 多种场景；风景用预设生活化场景；
-    最多 9 张；先发一句自然回应，再逐张生成发送，最后统一说明并写入一轮上下文。
+    不再使用固定外貌/预设场景提示词：由接入的模型（Agent）结合角色设定、最近聊天
+    与用户要求自己写出每一张照片的提示词，再按数量逐张生成发送，最后写入一轮上下文。
     """
     started = time.time() if started is None else started
     try:
         cleaned = imagegen.strip_chat_envelope(merged_message)
     except Exception:
         cleaned = str(merged_message or '').strip()
-    prompts = []
     try:
-        prompts = imagegen.build_photo_prompts(photo_req)
-    except Exception as e:
-        logger.warning(f"构建照片提示词失败 (用户 {user_id}): {e}")
-    if not prompts:
+        sc = int(photo_req.get('selfie_count') or 0)
+        lc = int(photo_req.get('landscape_count') or 0)
+    except Exception:
+        sc = lc = 0
+    total = sc + lc
+    if total <= 0:
         ok = _workspace_send_text(user_id, sender_name, username, cleaned, _IMAGE_USAGE_TEXT, True)
         return {'handled': True, 'reply_sent': ok, 'label': '照片请求(空)', 'elapsed': time.time() - started}
 
-    sc = int(photo_req.get('selfie_count') or 0)
-    lc = int(photo_req.get('landscape_count') or 0)
-    total = len(prompts)
     try:
         enabled = imagegen.image_generation_enabled()
     except Exception:
@@ -5062,6 +5065,28 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
         logger.error(f"拍照预检失败 - 用户 '{user_id}': {err}")
         ok = _workspace_send_text(user_id, sender_name, username, cleaned, f"照片生成失败：{_workspace_safe_text(err)}", True)
         return {'handled': True, 'reply_sent': ok, 'label': '拍照失败', 'elapsed': time.time() - started}
+
+    # 由 Agent 自己写每一张照片的提示词（无固定外貌/场景模板）
+    try:
+        role_prompt = get_user_prompt(user_id) or ''
+    except Exception:
+        role_prompt = ''
+    try:
+        prompts = imagegen.author_photo_prompts(
+            photo_req,
+            request_text=cleaned,
+            context_messages=history,
+            role_prompt=role_prompt,
+        )
+    except Exception as e:
+        logger.warning(f"Agent 撰写照片提示词失败，使用用户原话 (用户 {user_id}): {e}")
+        prompts = []
+    if not prompts:
+        prompts = imagegen.build_photo_prompts(photo_req, [cleaned] * total)
+    if not prompts:
+        ok = _workspace_send_text(user_id, sender_name, username, cleaned, _IMAGE_USAGE_TEXT, True)
+        return {'handled': True, 'reply_sent': ok, 'label': '照片请求(空)', 'elapsed': time.time() - started}
+    total = len(prompts)
 
     # 自然的先导回应（不再说“拍不好/删了/再等等”）
     if sc and lc:
@@ -5250,7 +5275,8 @@ def _handle_auto_image_markers(user_id, sender_name, username, original_message,
                 desc,
                 ws,
                 request_text=desc,
-                enhance=None,
+                # 标记里的画面描述是 Agent 自己写的，直接使用，不再套固定润色模板
+                enhance=False,
                 context_messages=history,
                 on_stage=lambda message, _idx=index: logger.info(f"配图阶段 {_idx}/{len(marker_list)} - 用户 '{user_id}': {message}"),
             )
@@ -5430,6 +5456,10 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
     if ws is None:
         return [], 0, 0, 0, 0
     history = _workspace_recent_messages(user_id, limit=8)
+    try:
+        role_prompt = get_user_prompt(user_id) or ''
+    except Exception:
+        role_prompt = ''
     explicit_s = int(decision.get("selfie_count") or 0) if decision.get("counts_explicit") else 0
     explicit_l = int(decision.get("landscape_count") or 0) if decision.get("counts_explicit") else 0
     generated: list[dict] = []
@@ -5460,9 +5490,12 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
         need_l = max(0, target_l - len(chosen_l))
         if need_s or need_l:
             try:
-                prompts = imagegen.build_photo_prompts({"selfie_count": need_s, "landscape_count": need_l})
+                prompts = imagegen.author_photo_prompts(
+                    {"selfie_count": need_s, "landscape_count": need_l},
+                    request_text=cleaned, context_messages=history, role_prompt=role_prompt,
+                )
             except Exception as e:
-                logger.warning(f"构建朋友圈补拍提示词失败: {e}")
+                logger.warning(f"Agent 撰写朋友圈补拍提示词失败: {e}")
                 prompts = []
             if prompts:
                 generated = _generate_missing_photos(
@@ -5496,7 +5529,16 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
         if cancel_check():
             raise _GlobalActionCancelled("用户叫停")
         try:
-            prompt = "为这条朋友圈配一张自然生活化照片，不要文字/拼图"
+            prompt = cleaned
+            try:
+                authored = imagegen.author_photo_prompts(
+                    {"selfie_count": 0, "landscape_count": 1},
+                    request_text=cleaned, context_messages=history, role_prompt=role_prompt,
+                )
+                if authored and str(authored[0].get("prompt") or "").strip():
+                    prompt = str(authored[0]["prompt"]).strip()
+            except Exception as prompt_err:
+                logger.warning(f"Agent 撰写朋友圈配图提示词失败，使用用户原话: {prompt_err}")
             result = imagegen.generate_image(
                 prompt, ws, orientation="landscape", enhance=False,
                 context_messages=history, request_text=cleaned, cancel_check=cancel_check,
