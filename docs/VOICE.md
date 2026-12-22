@@ -2,7 +2,7 @@
 
 v4.9.0 起，WeChatBot 接入本地 **Breeze TTS**（合成）与 **SenseVoice**（识别），
 让微信机器人可以发送语音消息、自动接听语音电话并用合成语音说话。
-v4.9.3 起支持 **Breeze TTS 2 运行环境一键下载并部署**（设置页「语音」卡片顶部实时进度，自动下载运行程序与模型，断点续传 + SHA-256 校验）；v4.9.2 起修复「撤销修改」等确认弹窗点不动的问题；v4.9.1 起支持 **自定义音色**（Breeze 音色库 `voices\*.breeze`，声音克隆：参考音频 + 逐字稿）。
+v4.9.4 起改为 **由接入的模型自己判断是否发语音**（默认 `VOICE_REPLY_MODE=模型判断`，AI 回复带 `[语音]` 标记就用语音消息发送）；v4.9.3 起支持 **Breeze TTS 2 运行环境一键下载并部署**（设置页「语音」卡片顶部实时进度，自动下载运行程序与模型，断点续传 + SHA-256 校验）；v4.9.2 起修复「撤销修改」等确认弹窗点不动的问题；v4.9.1 起支持 **自定义音色**（Breeze 音色库 `voices\*.breeze`，声音克隆：参考音频 + 逐字稿）。
 
 ## 1. 需要准备的本机资源
 
@@ -44,7 +44,7 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 | 配置键 | 默认 | 说明 |
 | --- | --- | --- |
 | `ENABLE_VOICE_TTS` | `True` | 语音总开关 |
-| `VOICE_REPLY_MODE` | `收到语音消息时` | 自动语音回复：`关闭` / `收到语音消息时` / `总是` |
+| `VOICE_REPLY_MODE` | `模型判断` | 自动语音回复：`模型判断`（默认，AI 回复带 `[语音]` 标记才发语音）/ `收到语音消息时`（对方发语音就语音回，AI 标记也生效）/ `总是` / `关闭` |
 | `VOICE_MAX_SECONDS` | `60` | 单条语音消息最长时长（微信上限 60 秒，超出截断并淡出） |
 | `BREEZE_SERVER_URL` | `http://127.0.0.1:8797` | 本地 Breeze 服务地址 |
 | `BREEZE_AUTO_START` | `True` | 服务未运行时自动拉起 |
@@ -55,6 +55,17 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 | `ENABLE_VOICE_CALL_ANSWER` | `True` | 自动接听语音电话 |
 | `VOICE_CALL_GREETING` | `喂？知夏在呢，怎么啦～` | 接通后的开场白 |
 | `VOICE_CALL_MAX_SECONDS` | `300` | 单次通话最长秒数，超过自动挂断 |
+
+### 由模型自己判断是否发语音（4.9.4）
+
+不再只靠固定模式——默认 `VOICE_REPLY_MODE=模型判断`，由接入的模型（DeepSeek）自己决定每条回复要不要用语音发：
+
+- **注入提示**：常规聊天（`get_deepseek_response(..., store_context=True)`，非摘要、非语音电话、非主动消息）会在本次请求的 system prompt 末尾临时追加 `voice.AI_VOICE_HINT`（只进本次请求，不写入 `prompts/*.md`、不写聊天上下文）；`ENABLE_VOICE_TTS=False` 或模式为 `关闭` 时不注入。
+- **AI 标记**：模型想让这条回复用语音说时，在回复最前面写 `[语音]`（也认 `【语音】` / `[发语音]` / `[语音回复]` / `[voice]`，不匹配收到的 `[语音消息]` 前缀）。`voice.split_voice_marker(reply)` 解析并去掉标记（没有标记时原文原样返回）；标记不会被朗读，也不会留在聊天上下文（`_replace_last_assistant_context` 同步清理）。
+- **决策** `voice.decide_voice_reply(mode, ai_marker=, got_voice_message=)`：`模型判断` = 有标记才语音；`收到语音消息时` = 对方发语音 或 有标记；`总是` = 全语音；`关闭` = 不自动语音（`/语音` 指令不受影响）。命中后走 `send_reply(..., voice_reply=True)`：Breeze TTS 合成 → 虚拟声卡注入 → 发送语音消息，失败自动回退为文字发送。
+- **实测（2026-12-22，DeepSeek deepseek-flash + 角色1 prompt）**：发「试着发个语音给我」→ 模型回复 `[语音] 嗯，试一下。能听清吗？` → 去掉标记后经 `send_reply(voice_reply=True)` 真实发出 4.2 秒语音消息到「文件传输助手」；普通闲聊不产生标记、按文字发送。
+- **其他路径防泄漏**：语音电话回复、提醒确认、错误回复等也会移除可能出现的 `[语音]` 标记；朗读前 `clean_voice_text()` 同样会去掉 `[语音]`，不会念出“语音”两个字。
+- 提示词原文见 `app/voice.py` 的 `AI_VOICE_HINT`；纯逻辑函数 `split_voice_marker` / `decide_voice_reply` / `auto_voice_enabled` / `auto_voice_hint` 都有单测（`tests/test_voice.py::VoiceMarkerTests`）。
 
 ## 3. 自定义音色（声音克隆，4.9.1）
 
@@ -81,7 +92,7 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 ## 4. 聊天指令
 
 - `/语音 你想说的话` —— 立即用 Breeze TTS 合成并发送一条语音消息（60 秒内）。
-- `/语音回复 开` / `/语音回复 总是` / `/语音回复 关` —— 设置 `VOICE_REPLY_MODE`（“开”=收到语音消息时用语音回）。
+- `/语音回复 模型` / `/语音回复 开` / `/语音回复 总是` / `/语音回复 关` —— 设置 `VOICE_REPLY_MODE`（`模型`=由 AI 自己判断要不要发语音，默认；`开`=收到语音消息时用语音回）。
 - `/接听电话 开` / `/接听电话 关` —— 开关自动接听语音电话。
 
 ## 5. 工作流程
@@ -97,7 +108,7 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 ### 收到语音消息
 
 - 微信未转出文字时，用 SenseVoice 识别（`app.voice.transcribe_audio`）填充 `[语音消息]: ...`。
-- `VOICE_REPLY_MODE=收到语音消息时` → 回复走 `send_reply(..., voice_reply=True)`：优先发语音消息，失败自动回退为文字。
+- `VOICE_REPLY_MODE=模型判断`（默认）→ 由 AI 自己判断：回复里带 `[语音]` 标记就走 `send_reply(..., voice_reply=True)` 优先发语音消息，失败自动回退为文字；`收到语音消息时`：对方发语音就用语音回（AI 标记 `[语音]` 也生效）；`总是`：所有回复都用语音；`关闭`：只发文字。
 
 ### 语音电话（`VoiceCallService`）
 
@@ -123,6 +134,7 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 - 电话对话中 AI 播报期间如果对方插话可能被截断（当前未做打断/回声消除，仅靠 loopback 静音判断切句）。
 - 若来电时默认麦克风原本就是 `CABLE Output`（比如声卡默认设备被系统改成了虚拟声卡），接听后仍能工作，但通话结束不会“恢复”成真实麦克风——建议把系统默认录音设备设成真实麦克风。
 - 自定义音色：音色名只能用字母 / 数字 / `-` / `_`（不能用中文或空格）；删除音色会同时删掉 `voices\<id>.breeze` 文件，不可恢复；试听使用本机默认播放设备，合成期间需等待（首次会拉起 Breeze 加载模型）。
-- 测试：`tests/test_voice.py`（60 项）覆盖文本清洗、WAV/重采样、合成请求（mock）、voice_id 透传与音色库列表/保存/删除（mock）、发送流程与语音电话对话循环（fake 设备）；`tests/test_breeze_setup.py`（14 项）覆盖状态检测、下载解压部署、断点续传、多源回退、取消保留断点、路径穿越防护、磁盘空间检查；全量 427 项通过（2026-12-22）。
+- 测试：`tests/test_voice.py`（67 项）覆盖文本清洗、`[语音]` 标记解析与 `decide_voice_reply` 决策矩阵、提示词注入开关、WAV/重采样、合成请求（mock）、voice_id 透传与音色库列表/保存/删除（mock）、发送流程与语音电话对话循环（fake 设备）；`tests/test_breeze_setup.py`（14 项）覆盖状态检测、下载解压部署、断点续传、多源回退、取消保留断点、路径穿越防护、磁盘空间检查；全量 434 项通过（2026-12-22）。
+- 4.9.4：由接入的模型自己判断是否发语音：`VOICE_REPLY_MODE` 新增默认值 `模型判断`（AI 回复带 `[语音]` 标记即用 Breeze TTS 合成语音消息发送，标记从正文与上下文移除，失败回退文字）；`收到语音消息时` 也支持 AI 主动标记 `[语音]`；`/语音回复 模型 | 开 | 总是 | 关`；修复文字让机器人「发条语音给我」时只回文字/口头假装发语音的问题。
 - 4.9.3：新增「Breeze TTS 2 运行环境」面板与一键下载并部署（`app/breeze_setup.py`）：检测 `breeze-server.exe` / `libbreeze.dll` / 模型 `breeze-tts-2-q8_0.gguf`，缺失时一键下载部署并实时显示进度（进度条 + 百分比 + 已下载/总量 + 速度 + 剩余时间 + 下载源），支持取消（保留断点）、断点续传、多源自动回退与 SHA-256 校验；模型优先魔搭 ModelScope 镜像（实测 16.86 MB/s），运行程序走 GitHub 发布包镜像；部署完成后自动刷新音色库状态。
 - 4.9.2：修复主窗口刷新标题栏时抢焦点导致模态弹窗（如设置页「撤销修改」确认框）点不动、关不掉的问题；修复「启用语音识别」开关误显示为文本框导致设置页一直提示「有未保存的修改」的问题。

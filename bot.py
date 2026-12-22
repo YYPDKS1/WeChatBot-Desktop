@@ -1916,6 +1916,7 @@ def _handle_response_error(error_info, user_id, attempt, label, is_assistant=Fal
 
 
 _IMAGE_HINT_LOGGED = False
+_VOICE_HINT_LOGGED = False
 
 
 def get_deepseek_response(message, user_id, store_context=True, is_summary=False, max_tokens=None,
@@ -1934,6 +1935,7 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
         use_online_settings (bool): True 时使用 ONLINE_*（DeepSeek 官方 + deepseek-flash）路由。
     """
     global _IMAGE_HINT_LOGGED
+    global _VOICE_HINT_LOGGED
     try:
         logger.info(f"调用 Chat API - ID: {user_id}, 是否存储上下文: {store_context}, 消息: {message[:100]}...") # 日志记录消息片段
 
@@ -1988,6 +1990,24 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
                                 )
                 except Exception as hint_err:
                     logger.warning(f"追加自动配图提示失败: {hint_err}")
+
+            # 发语音提示（4.9.4）：仅常规聊天注入（语音电话另有口语化提示，不注入）。
+            # 由接入的模型自己判断要不要发语音：AI 回复里带 [语音] 标记 → 用语音消息发送。
+            # 主动消息（触发主动发消息：…）不走语音发送，也不注入提示，避免模型以为回复会变成语音
+            if not is_summary and not str(message or '').startswith('[语音通话]') and '触发主动发消息：' not in str(message or ''):
+                try:
+                    voice_hint = voice_api.auto_voice_hint()
+                    if voice_hint:
+                        system_msg = messages_to_send[0]
+                        system_msg["content"] = str(system_msg.get("content") or "") + voice_hint
+                        if not _VOICE_HINT_LOGGED:
+                            _VOICE_HINT_LOGGED = True
+                            logger.info(
+                                "发语音能力已启用（VOICE_REPLY_MODE=%s）：AI 回复可带 [语音] 标记，由模型自己决定是否用语音消息回复。",
+                                voice_api.get_voice_settings().get('VOICE_REPLY_MODE'),
+                            )
+                except Exception as hint_err:
+                    logger.warning(f"追加发语音提示失败: {hint_err}")
 
             # 2. 管理并检索聊天历史记录
             with queue_lock: # 确保对 chat_contexts 的访问是线程安全的
@@ -3642,15 +3662,16 @@ def _handle_text_command_if_any(original_content: str, user_id: str) -> bool:
         if normalized.startswith('/语音回复') or normalized.startswith('/vreply'):
             _arg = normalized.split(None, 1)[1].strip() if len(normalized.split(None, 1)) > 1 else ''
             _map = {
+                '模型': '模型判断', '模型判断': '模型判断', 'ai': '模型判断', '智能': '模型判断', '自动': '模型判断',
                 '关': '关闭', '关闭': '关闭', 'off': '关闭', '0': '关闭',
                 '语音': '收到语音消息时', '收到语音消息时': '收到语音消息时', 'auto': '收到语音消息时', '开': '收到语音消息时', '开启': '收到语音消息时', '1': '收到语音消息时',
                 '总是': '总是', '总是语音': '总是', 'all': '总是', 'on': '总是',
             }
             if not _arg or _arg.lower() not in _map:
-                _cur = str(get_dynamic_config('VOICE_REPLY_MODE', '收到语音消息时'))
+                _cur = str(get_dynamic_config('VOICE_REPLY_MODE', '模型判断'))
                 reply_text = (
                     f"当前自动语音回复模式：{_cur}\n"
-                    "用法：/语音回复 开（收到语音消息时用语音回）| /语音回复 总是 | /语音回复 关"
+                    "用法：/语音回复 模型（由 AI 自己判断要不要发语音，默认）| /语音回复 开（收到语音消息时用语音回）| /语音回复 总是 | /语音回复 关"
                 )
             else:
                 _new_mode = _map[_arg.lower()]
@@ -3718,6 +3739,10 @@ def _voice_call_reply(text: str, caller: str) -> str:
             reply = reply.split('</think>', 1)[1]
         try:
             reply, _markers = imagegen.split_image_markers(reply)
+        except Exception:
+            pass
+        try:
+            reply, _voice_marker = voice_api.split_voice_marker(reply)
         except Exception:
             pass
         reply = reply.replace('## 记忆片段', '').strip()
@@ -5501,15 +5526,17 @@ def process_user_messages(user_id):
             reply = get_deepseek_response(merged_message, user_id, store_context=True)
         model_elapsed += time.time() - _t
 
-        # --- 4.9.0：决定这次是否用语音消息回复（VOICE_REPLY_MODE） ---
+        # --- 4.9.4：决定这次是否用语音消息回复（VOICE_REPLY_MODE，默认「模型判断」） ---
+        # 由接入的模型自己判断：它在回复里带 [语音] 标记 → 用语音消息发送（见下方解析）。
         voice_reply = False
+        voice_mode = '模型判断'
+        _got_voice_message = '[语音消息]' in str(merged_message or '')
         try:
             if not is_auto_message:
-                _vmode = str(get_dynamic_config('VOICE_REPLY_MODE', '收到语音消息时') or '').strip()
-                if _vmode == '总是':
-                    voice_reply = True
-                elif _vmode == '收到语音消息时' and '[语音消息]' in str(merged_message or ''):
-                    voice_reply = True
+                voice_mode = str(get_dynamic_config('VOICE_REPLY_MODE', '模型判断') or '').strip()
+                voice_reply = voice_api.decide_voice_reply(
+                    voice_mode, ai_marker=False, got_voice_message=_got_voice_message,
+                )
         except Exception:
             voice_reply = False
 
@@ -5521,6 +5548,24 @@ def process_user_messages(user_id):
 
             # 屏蔽记忆片段发送（如果包含）
             if "## 记忆片段" not in reply:
+                # 4.9.4：解析 AI 自主发语音标记 [语音]（模型自己判断这条回复要不要用语音发）
+                _voice_marker = False
+                try:
+                    _voice_clean, _voice_marker = voice_api.split_voice_marker(reply)
+                    if _voice_marker:
+                        if str(_voice_clean).strip():
+                            reply = _voice_clean
+                            if voice_api.decide_voice_reply(voice_mode, ai_marker=True, got_voice_message=_got_voice_message):
+                                voice_reply = True
+                                logger.info(f"AI 自主发语音：[语音] 标记命中，这条回复改用语音消息发送 (用户 {user_id}, 模式: {voice_mode})")
+                            else:
+                                logger.info(f"AI 回复含 [语音] 标记，但当前模式 {voice_mode} 不自动发语音，按文字发送 (用户 {user_id})")
+                        else:
+                            _voice_marker = False  # 只有标记、没有正文：当作普通回复原样发送
+                            logger.warning(f"AI 回复只有 [语音] 标记、没有正文，按文字处理 (用户 {user_id})")
+                except Exception as voice_mark_err:
+                    logger.warning(f"解析语音标记失败 (用户 {user_id}): {voice_mark_err}")
+                    _voice_marker = False
                 # 处理 AI 回复里的 [画图: ...] 自动配图标记：始终先移除标记，再发送/存储
                 try:
                     clean_reply, image_markers = imagegen.split_image_markers(reply)
@@ -5528,11 +5573,13 @@ def process_user_messages(user_id):
                     logger.warning(f"解析画图标记失败 (用户 {user_id}): {img_split_err}")
                     clean_reply, image_markers = reply, []
                 if not image_markers:
-                    clean_reply = reply  # 无标记：完全保持原回复（含原有空白）
-                if image_markers:
-                    logger.info(f"AI 回复含 {len(image_markers)} 个画图标记，已从文本中移除: {image_markers}")
+                    clean_reply = reply  # 无画图标记：保持（已去掉 [语音] 标记的）回复原样（含原有空白）
+                if image_markers or _voice_marker:
+                    if image_markers:
+                        logger.info(f"AI 回复含 {len(image_markers)} 个画图标记，已从文本中移除: {image_markers}")
                     # 先更新已存储的 assistant 上下文，确保后续历史不含标记
                     _replace_last_assistant_context(user_id, clean_reply)
+                if image_markers:
                     if clean_reply:
                         _t = time.time()
                         send_reply(user_id, sender_name, username, merged_message, clean_reply, voice_reply=voice_reply)
@@ -5573,11 +5620,13 @@ def process_user_messages(user_id):
                     send_elapsed += time.time() - _t
                     timing_reply_sent = True
             else:
-                # 记忆片段本就不发送；若同时带画图标记，也先移除，避免污染后续上下文
+                # 记忆片段本就不发送；若同时带画图/语音标记，也先移除，避免污染后续上下文
                 try:
                     mem_clean, mem_markers = imagegen.split_image_markers(reply)
-                    if mem_markers:
+                    mem_clean, mem_voice = voice_api.split_voice_marker(mem_clean)
+                    if mem_markers or mem_voice:
                         _replace_last_assistant_context(user_id, mem_clean)
+                    if mem_markers:
                         logger.info(f"记忆片段回复含 {len(mem_markers)} 个画图标记，已移除且不生成图片。")
                 except Exception as mem_img_err:
                     logger.debug(f"记忆片段回复画图标记清理失败: {mem_img_err}")
@@ -6811,6 +6860,12 @@ def send_error_reply(user_id, error_description_for_ai, fallback_message, error_
     try:
         # 调用AI生成符合人设的错误消息
         ai_error_reply = get_deepseek_response(error_description_for_ai, user_id=user_id, store_context=True)
+        try:
+            ai_error_reply, _err_voice_marker = voice_api.split_voice_marker(ai_error_reply)
+            if _err_voice_marker:
+                _replace_last_assistant_context(user_id, ai_error_reply)
+        except Exception:
+            pass
         logger.info(f"AI生成的错误回复: {ai_error_reply[:100]}...")
         # 使用send_reply发送AI生成的回复
         send_reply(user_id, user_id, user_id, f"[错误处理: {error_context_log}]", ai_error_reply)
@@ -7167,6 +7222,12 @@ def send_confirmation_reply(user_id, confirmation_prompt, log_context, fallback_
     try:
         # 调用 AI 生成确认回复，存储上下文
         confirmation_msg = get_deepseek_response(confirmation_prompt, user_id=user_id, store_context=True)
+        try:
+            confirmation_msg, _conf_voice_marker = voice_api.split_voice_marker(confirmation_msg)
+            if _conf_voice_marker:
+                _replace_last_assistant_context(user_id, confirmation_msg)
+        except Exception:
+            pass
         logger.info(f"已为用户 {user_id} 生成提醒确认消息: {confirmation_msg[:100]}...")
         # 使用 send_reply 发送 AI 生成的确认消息
         send_reply(user_id, user_id, user_id, log_context, confirmation_msg)

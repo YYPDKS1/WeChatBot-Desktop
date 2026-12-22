@@ -186,7 +186,7 @@ DEFAULTS: dict[str, Any] = {
     "BREEZE_VOICE_ID": "",
     "BREEZE_VOICE_INSTRUCTION": "一位温柔亲和的年轻女性，声音软糯自然，带一点撒娇的亲昵感，语速自然，口语化生活化。",
     "BREEZE_CFG_SCALE": 2.5,
-    "VOICE_REPLY_MODE": "收到语音消息时",
+    "VOICE_REPLY_MODE": "模型判断",
     "VOICE_MAX_SECONDS": 60,
     "ENABLE_VOICE_ASR": True,
     "ENABLE_VOICE_CALL_ANSWER": True,
@@ -386,7 +386,7 @@ GROUPS: tuple[FieldGroup, ...] = (
         description="用本地 Breeze TTS 合成语音（24kHz），通过 VB-Audio Virtual Cable 虚拟声卡把声音送入微信的麦克风来发送语音消息、接听语音电话；收到的语音消息用本机 SenseVoice 转写。",
         fields=(
             Field("ENABLE_VOICE_TTS", "启用语音功能", "bool", True, group="voice", hint="总开关；关闭后 /语音、语音回复、语音电话都不会合成语音"),
-            Field("VOICE_REPLY_MODE", "自动语音回复", "select", "收到语音消息时", group="voice", options=("关闭", "收到语音消息时", "总是"), hint="收到语音消息时=对方发语音就用语音回；总是=所有回复都用语音消息；关闭=只在 /语音 指令时发语音"),
+            Field("VOICE_REPLY_MODE", "自动语音回复", "select", "模型判断", group="voice", options=("模型判断", "收到语音消息时", "总是", "关闭"), hint="模型判断（推荐）=由接入的 AI 自己决定这次要不要用语音回（它在回复里带 [语音] 标记就发语音）；收到语音消息时=对方发语音就用语音回，AI 主动标记 [语音] 时也发语音；总是=所有回复都用语音消息；关闭=只发文字（手动 /语音 指令仍可用）"),
             Field("VOICE_MAX_SECONDS", "语音消息最长时长（秒）", "int", 60, group="voice", min=5, max=60, unit="秒", hint="超过会被截断（微信语音消息上限 60 秒）"),
             Field("BREEZE_SERVER_URL", "Breeze TTS 服务地址", "str", "http://127.0.0.1:8797", group="voice", placeholder="http://127.0.0.1:8797", hint="本地 breeze-server.exe 的监听地址；启动后会先查 /health"),
             Field("BREEZE_AUTO_START", "自动启动 Breeze 服务", "bool", True, group="voice", hint="服务未运行时自动拉起数据目录 breeze/breeze-server.exe（冷启动约 1-2 分钟）"),

@@ -217,7 +217,7 @@ CONFIG_SCHEMA_VERSION = 3
 # Breeze TTS 语音（4.9.0）：本地 Breeze TTS 合成语音 → 经 VB-Audio Virtual Cable 发送微信语音消息 / 接听语音电话
 # 需要有：VB-Cable 虚拟声卡；breeze/breeze-server.exe + 模型；models/sense-voice 识别模型
 ENABLE_VOICE_TTS = True
-VOICE_REPLY_MODE = '收到语音消息时'
+VOICE_REPLY_MODE = '模型判断'
 VOICE_MAX_SECONDS = 60
 BREEZE_VOICE_ID = ''
 BREEZE_SERVER_URL = 'http://127.0.0.1:8797'

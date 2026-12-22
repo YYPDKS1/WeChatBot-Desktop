@@ -42,6 +42,17 @@ DEFAULT_VOICE_INSTRUCTION = (
 DEFAULT_CALL_GREETING = "喂？知夏在呢，怎么啦～"
 CALL_ASR_RATE = 16000
 
+# 4.9.4：由接入的模型自己判断是否发语音 —— 追加到本次 system prompt 末尾的「发语音能力」说明
+# （只进入本次请求，不写入 prompt 文件/聊天上下文）。AI 回复里带 [语音] 标记即用语音消息发送。
+AI_VOICE_HINT = (
+    "\n\n【发语音能力】系统可以把你的本条回复转成微信语音消息发给对方（本地 Breeze TTS 合成你的声音，经虚拟声卡送入微信麦克风，对方会听到你亲口说的声音）。"
+    "是否发语音由你自己判断：当对方明确要你发语音 / 想听你的声音，或对方发来的是语音消息，"
+    "或者此刻用声音说更自然（撒娇、哄睡、说晚安、安慰、亲口说一句想念）时，"
+    "就在回复的最前面单独写一个标记 [语音]，然后把想说的话写在后面；"
+    "标记只是通知系统把这条回复用语音发出，正文会被朗读，不要写“已经发语音了 / 你听到没有”之类的话去确认发送动作。"
+    "普通文字聊天不要加 [语音] 标记。"
+)
+
 
 class VoiceError(RuntimeError):
     """语音功能通用异常。"""
@@ -144,6 +155,8 @@ def sense_voice_dir() -> Path:
 # --------------------------------------------------------------------------
 # 配置读取（动态读数据目录 config.py，带默认值）
 # --------------------------------------------------------------------------
+VOICE_REPLY_MODES = ("模型判断", "收到语音消息时", "总是", "关闭")
+
 VOICE_DEFAULTS: dict[str, Any] = {
     "ENABLE_VOICE_TTS": True,
     "BREEZE_SERVER_URL": DEFAULT_BREEZE_URL,
@@ -151,7 +164,7 @@ VOICE_DEFAULTS: dict[str, Any] = {
     "BREEZE_VOICE_ID": "",
     "BREEZE_VOICE_INSTRUCTION": DEFAULT_VOICE_INSTRUCTION,
     "BREEZE_CFG_SCALE": 2.5,
-    "VOICE_REPLY_MODE": "收到语音消息时",
+    "VOICE_REPLY_MODE": "模型判断",
     "ENABLE_VOICE_ASR": True,
     "ENABLE_VOICE_CALL_ANSWER": True,
     "VOICE_CALL_GREETING": DEFAULT_CALL_GREETING,
@@ -199,12 +212,46 @@ def get_voice_settings() -> dict[str, Any]:
     vid = str(merged.get("BREEZE_VOICE_ID") or "").strip()
     merged["BREEZE_VOICE_ID"] = vid if vid and VOICE_ID_PATTERN.match(vid) else ""
     mode = str(merged.get("VOICE_REPLY_MODE") or "").strip()
-    if mode not in ("关闭", "收到语音消息时", "总是"):
-        mode = "收到语音消息时"
+    if mode not in VOICE_REPLY_MODES:
+        mode = VOICE_REPLY_MODES[0]
     merged["VOICE_REPLY_MODE"] = mode
     if not str(merged.get("VOICE_CALL_GREETING") or "").strip():
         merged["VOICE_CALL_GREETING"] = DEFAULT_CALL_GREETING
     return merged
+
+
+# --------------------------------------------------------------------------
+# 4.9.4：由接入的模型自己判断是否发语音（[语音] 标记）
+# --------------------------------------------------------------------------
+def auto_voice_enabled(settings: Optional[dict[str, Any]] = None) -> bool:
+    """自动语音回复（含 AI 自主标记 [语音]）是否可用：总开关开启且模式不是「关闭」。"""
+    settings = settings or get_voice_settings()
+    if not settings.get("ENABLE_VOICE_TTS", True):
+        return False
+    return str(settings.get("VOICE_REPLY_MODE") or VOICE_REPLY_MODES[0]).strip() != "关闭"
+
+
+def auto_voice_hint(settings: Optional[dict[str, Any]] = None) -> str:
+    """追加到本次 system prompt 末尾的「发语音能力」说明；未开启或模式为「关闭」时返回空串。"""
+    return AI_VOICE_HINT if auto_voice_enabled(settings) else ""
+
+
+def decide_voice_reply(mode: str, *, ai_marker: bool = False, got_voice_message: bool = False) -> bool:
+    """决定这条回复是否用微信语音消息发送。
+
+    - 模型判断（默认）：AI 回复里带 [语音] 标记才发语音（完全由接入的模型自己决定）；
+    - 收到语音消息时：对方发来语音就用语音回；AI 主动标记 [语音] 时也发语音；
+    - 总是：全部用语音；
+    - 关闭：不自动发语音（手动 /语音 指令仍可用）。
+    """
+    mode = str(mode or "").strip()
+    if mode == "关闭":
+        return False
+    if mode == "总是":
+        return True
+    if mode == "模型判断":
+        return bool(ai_marker)
+    return bool(ai_marker or got_voice_message)
 
 
 # --------------------------------------------------------------------------
@@ -953,6 +1000,24 @@ def transcribe_audio(pcm, sr: int) -> str:
 # 文本清洗（给 TTS 读的文本别带表情/动作/链接）
 # --------------------------------------------------------------------------
 _MARKER_RE = re.compile(r"\[(tickle|tickle_self|recall|画图:[^\]]*)\]")
+# AI 自主发语音标记：[语音] / 【语音】 / [发语音] / [语音回复] / [voice]（不匹配用户消息的 [语音消息] 前缀）
+_VOICE_MARKER_RE = re.compile(r"[\[【]\s*(?:语音回复|发语音|语音|voice|send_voice)\s*[\]】]", re.I)
+
+
+def split_voice_marker(text: str) -> tuple[str, bool]:
+    """解析 AI 回复里的 [语音] 标记（4.9.4：由接入的模型自己判断是否发语音）。
+
+    返回 (清理后的文本, 是否要求发语音)。没有标记时原文原样返回（不改动任何空白）。
+    标记可单独占一行，也可写在回复开头或句中；去掉标记后多余的空白会被收拢。
+    """
+    raw = str(text or "")
+    if not raw or not _VOICE_MARKER_RE.search(raw):
+        return raw, False
+    cleaned = _VOICE_MARKER_RE.sub("", raw)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n[ \t]*\n+", "\n", cleaned)
+    cleaned = re.sub(r"^\s*\n+", "", cleaned)
+    return cleaned.strip(), True
 _PAREN_RE = re.compile(r"[（(][^（）()]{0,80}[）)]")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
 _EMOJI_RE = re.compile(
@@ -974,6 +1039,7 @@ _EMOJI_RE = re.compile(
 def clean_voice_text(text: str) -> str:
     """去掉不适合朗读的标记：表情、括号动作、链接、markdown 符号。"""
     s = str(text or "")
+    s = _VOICE_MARKER_RE.sub("", s)
     s = _MARKER_RE.sub("", s)
     s = _URL_RE.sub("", s)
     s = _PAREN_RE.sub("", s)

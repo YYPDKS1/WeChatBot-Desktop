@@ -71,7 +71,8 @@ class VoiceConfigTests(VoiceTestCase):
     def test_schema_field_definitions(self) -> None:
         by_key = {f.key: f for f in config_schema.FIELDS}
         self.assertEqual(by_key["VOICE_REPLY_MODE"].kind, "select")
-        self.assertEqual(tuple(by_key["VOICE_REPLY_MODE"].options), ("关闭", "收到语音消息时", "总是"))
+        self.assertEqual(tuple(by_key["VOICE_REPLY_MODE"].options), ("模型判断", "收到语音消息时", "总是", "关闭"))
+        self.assertEqual(by_key["VOICE_REPLY_MODE"].default, "模型判断")
         self.assertEqual(by_key["VOICE_MAX_SECONDS"].kind, "int")
         self.assertEqual((by_key["VOICE_MAX_SECONDS"].min, by_key["VOICE_MAX_SECONDS"].max), (5, 60))
         self.assertEqual((by_key["VOICE_CALL_MAX_SECONDS"].min, by_key["VOICE_CALL_MAX_SECONDS"].max), (30, 1800))
@@ -116,7 +117,7 @@ class VoiceConfigTests(VoiceTestCase):
     def test_get_voice_settings_rejects_invalid_mode(self) -> None:
         self.write_config("VOICE_REPLY_MODE = '乱写的'\nVOICE_MAX_SECONDS = 9999\n")
         s = voice.get_voice_settings()
-        self.assertEqual(s["VOICE_REPLY_MODE"], "收到语音消息时")
+        self.assertEqual(s["VOICE_REPLY_MODE"], "模型判断")
         self.assertEqual(s["VOICE_MAX_SECONDS"], 60)
 
     def test_config_store_roundtrip_voice_keys(self) -> None:
@@ -127,6 +128,87 @@ class VoiceConfigTests(VoiceTestCase):
         self.assertFalse(loaded["ENABLE_VOICE_CALL_ANSWER"])
         self.assertEqual(loaded["VOICE_MAX_SECONDS"], 45)
         self.assertEqual(voice.get_voice_settings()["VOICE_REPLY_MODE"], "总是")
+
+
+class VoiceMarkerTests(VoiceTestCase):
+    """4.9.4：由接入的模型自己判断是否发语音（[语音] 标记 / decide_voice_reply / 提示词）。"""
+
+    def test_split_voice_marker_variants(self) -> None:
+        cases = [
+            ("[语音]好，我试试。", "好，我试试。"),
+            ("[语音]\n\n喂？能听到吗？", "喂？能听到吗？"),
+            ("好呀\n[语音]\n你听", "好呀\n你听"),
+            ("【语音】晚安啦", "晚安啦"),
+            ("[发语音] 想你了", "想你了"),
+            ("[语音回复] 抱抱", "抱抱"),
+            ("[VOICE] hello", "hello"),
+            ("先说一句 [语音] 然后继续", "先说一句  然后继续"),
+        ]
+        for raw, expected in cases:
+            clean, marked = voice.split_voice_marker(raw)
+            self.assertTrue(marked, raw)
+            self.assertEqual(clean, expected, raw)
+
+    def test_split_voice_marker_without_marker_keeps_text_verbatim(self) -> None:
+        for raw in ("普通文字回复", "  带空白的回复  \n第二行", "", None, "[语音消息]: 这是收到的语音", "说到语音两个字不算"):
+            clean, marked = voice.split_voice_marker(raw)
+            self.assertFalse(marked, repr(raw))
+            self.assertEqual(clean, raw if raw is not None else "", repr(raw))
+
+    def test_clean_voice_text_strips_voice_marker(self) -> None:
+        cleaned = voice.clean_voice_text("[语音] 知夏在呢，怎么啦～")
+        self.assertNotIn("语音", cleaned)
+        self.assertIn("知夏在呢", cleaned)
+        self.assertEqual(voice.split_voice_text("[语音] 晚安。"), ["晚安。"])
+
+    def test_decide_voice_reply_modes(self) -> None:
+        # 模型判断（默认）：只看 AI 标记
+        self.assertTrue(voice.decide_voice_reply("模型判断", ai_marker=True))
+        self.assertFalse(voice.decide_voice_reply("模型判断", ai_marker=False))
+        self.assertFalse(voice.decide_voice_reply("模型判断", ai_marker=False, got_voice_message=True))
+        # 收到语音消息时：收到的语音消息用语音回；AI 标记也生效
+        self.assertTrue(voice.decide_voice_reply("收到语音消息时", got_voice_message=True))
+        self.assertTrue(voice.decide_voice_reply("收到语音消息时", ai_marker=True))
+        self.assertFalse(voice.decide_voice_reply("收到语音消息时"))
+        # 总是 / 关闭
+        self.assertTrue(voice.decide_voice_reply("总是"))
+        self.assertTrue(voice.decide_voice_reply("总是", ai_marker=True, got_voice_message=True))
+        self.assertFalse(voice.decide_voice_reply("关闭"))
+        self.assertFalse(voice.decide_voice_reply("关闭", ai_marker=True, got_voice_message=True))
+        # 未知/空模式按「收到语音消息时」处理
+        self.assertTrue(voice.decide_voice_reply("", got_voice_message=True))
+        self.assertTrue(voice.decide_voice_reply("乱写", ai_marker=True))
+
+    def test_auto_voice_hint_gating(self) -> None:
+        hint = voice.auto_voice_hint()
+        self.assertIn("[语音]", hint)
+        self.assertIn("由你自己判断", hint)
+        base = voice.get_voice_settings()
+        self.assertTrue(voice.auto_voice_enabled())
+        # 总开关关闭 / 模式关闭 → 不注入提示
+        off_tts = dict(base, ENABLE_VOICE_TTS=False)
+        self.assertFalse(voice.auto_voice_enabled(off_tts))
+        self.assertEqual(voice.auto_voice_hint(off_tts), "")
+        off_mode = dict(base, VOICE_REPLY_MODE="关闭")
+        self.assertFalse(voice.auto_voice_enabled(off_mode))
+        self.assertEqual(voice.auto_voice_hint(off_mode), "")
+        # 总是 / 收到语音消息时 也允许 AI 标记发语音
+        for mode in ("总是", "收到语音消息时", "模型判断"):
+            s = dict(base, VOICE_REPLY_MODE=mode)
+            self.assertTrue(voice.auto_voice_enabled(s), mode)
+            self.assertIn("[语音]", voice.auto_voice_hint(s), mode)
+
+    def test_get_voice_settings_accepts_model_mode(self) -> None:
+        self.write_config("VOICE_REPLY_MODE = '模型判断'\n")
+        self.assertEqual(voice.get_voice_settings()["VOICE_REPLY_MODE"], "模型判断")
+        self.write_config("VOICE_REPLY_MODE = '关闭'\n")
+        self.assertEqual(voice.get_voice_settings()["VOICE_REPLY_MODE"], "关闭")
+        self.assertEqual(voice.auto_voice_hint(), "")
+
+    def test_default_mode_is_model_decided(self) -> None:
+        self.assertEqual(voice.VOICE_DEFAULTS["VOICE_REPLY_MODE"], "模型判断")
+        self.assertEqual(config_schema.DEFAULTS["VOICE_REPLY_MODE"], "模型判断")
+        self.assertEqual(voice.get_voice_settings()["VOICE_REPLY_MODE"], "模型判断")
 
 
 class VoiceTextTests(unittest.TestCase):
@@ -826,7 +908,8 @@ class BotVoiceIntegrationTests(unittest.TestCase):
 
     def test_bot_defines_voice_helpers(self) -> None:
         src = (ROOT / "bot.py").read_text(encoding="utf-8")
-        for token in ("_voice_extract_message_pcm", "_voice_call_reply", "/语音回复", "/接听电话", "voice_api.start_call_service", "voice_reply=voice_reply"):
+        for token in ("_voice_extract_message_pcm", "_voice_call_reply", "/语音回复", "/接听电话", "voice_api.start_call_service", "voice_reply=voice_reply",
+                      "split_voice_marker", "decide_voice_reply", "auto_voice_hint"):
             self.assertIn(token, src, token)
 
     def test_spec_includes_voice_module(self) -> None:

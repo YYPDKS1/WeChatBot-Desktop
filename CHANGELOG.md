@@ -7,6 +7,17 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.9.4 (2026年12月22日)
+- **由接入的模型自己判断是否发语音（`[语音]` 标记）**
+  - 根因：4.9.0 的语音回复只看 `VOICE_REPLY_MODE`（默认 `收到语音消息时` 只认收到的 `[语音消息]`），用户在文字里说「试着发个语音给我」时 `voice_reply=False`，AI 只能回文字（甚至口头假装发了语音）。另外实测语音发送链路本身正常（`send_voice_text` → Breeze TTS → VB-Cable → 微信「发送语音」成功）。
+  - `app/voice.py` 新增 `AI_VOICE_HINT`（「发语音能力」说明）与 `split_voice_marker()` / `decide_voice_reply()` / `auto_voice_enabled()` / `auto_voice_hint()`；`clean_voice_text()` 也会去掉 `[语音]` 标记，避免朗读出“语音”两个字。
+  - `bot.py` 的 `get_deepseek_response()` 在常规聊天（非摘要 / 非语音电话 / 非主动消息）里把 `AI_VOICE_HINT` 临时追加到本次 system prompt（不写 prompt 文件、不写上下文）；`ENABLE_VOICE_TTS=False` 或模式 `关闭` 时不注入。
+  - `process_user_messages()` 解析 AI 回复里的 `[语音]` / `【语音】` / `[发语音]` / `[语音回复]` / `[voice]` 标记：去掉标记并同步清理已存储的 assistant 上下文，命中后 `send_reply(..., voice_reply=True)` 走语音消息（失败自动回退文字）；只有标记没有正文时按普通回复原样发送。
+  - `VOICE_REPLY_MODE` 新增选项并成为默认值 **`模型判断`**（AI 回复带 `[语音]` 标记才发语音，完全由模型决定）；`收到语音消息时` 语义扩展为「对方发语音 或 AI 主动标记 `[语音]`」；`总是` / `关闭` 不变。`/语音回复 模型 | 开 | 总是 | 关`（也认 `ai` / `智能` / `自动`）。
+  - 语音电话回复、提醒确认、错误回复等路径也移除可能出现的 `[语音]` 标记，避免字面量泄漏；`defaults/config.py`、`app/config_schema.py`、`app/voice.py` 默认值同步为 `模型判断`。
+  - 实测：DeepSeek（deepseek-flash + 角色1）收到「试着发个语音给我」输出 `[语音] 嗯，试一下。能听清吗？`，去掉标记后经 `send_reply(voice_reply=True)` 真实发出 4.2 秒语音消息到「文件传输助手」；普通闲聊不输出标记。
+- 测试：`tests/test_voice.py` 新增 `VoiceMarkerTests`（7 项：标记各种写法/无标记原文保持不变/清洗不朗读标记/决策矩阵/提示注入开关/配置读取/默认模式）；全量 434 项通过。
+- 文档：更新 `docs/VOICE.md`、`readme.md`、`使用说明.md`、`CHANGELOG.md` 及 `release\` 同名副本；版本 4.9.4。
 ## v4.9.3 (2026年12月22日)
 - **Breeze TTS 2 一键下载并部署（实时进度）**
   - 新增 `app/breeze_setup.py`：`breeze_install_status()` 检测本地 `breeze-server.exe` / `libbreeze.dll` / 模型 `breeze-tts-2-q8_0.gguf` 是否齐全（只查文件，很快），并统计缺失项、已下载的 `.part` 断点、磁盘剩余空间是否足够；`install_breeze_tts(progress, cancel)` 顺序执行「下载运行程序 zip → SHA-256 校验 → 解压到 `breeze\`（去掉顶层目录、防路径穿越）→ 下载模型到 `breeze\models\` → 校验 → 完成」。
