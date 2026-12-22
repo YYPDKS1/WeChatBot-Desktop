@@ -7,6 +7,16 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.9.3 (2026年12月22日)
+- **Breeze TTS 2 一键下载并部署（实时进度）**
+  - 新增 `app/breeze_setup.py`：`breeze_install_status()` 检测本地 `breeze-server.exe` / `libbreeze.dll` / 模型 `breeze-tts-2-q8_0.gguf` 是否齐全（只查文件，很快），并统计缺失项、已下载的 `.part` 断点、磁盘剩余空间是否足够；`install_breeze_tts(progress, cancel)` 顺序执行「下载运行程序 zip → SHA-256 校验 → 解压到 `breeze\`（去掉顶层目录、防路径穿越）→ 下载模型到 `breeze\models\` → 校验 → 完成」。
+  - 多源自动回退：运行程序 `gh-proxy.org → v6.gh-proxy.com → GitHub 直连 → ghproxy.net`；模型 `魔搭 ModelScope（国内高速，实测 16.86 MB/s）→ hf-mirror → HuggingFace`。每个源最多重试 3 次，连续失败或校验不通过删掉 `.part` 换下一个源；支持 HTTP Range 断点续传，取消后保留 `.part` 下次续下。
+  - 设置页「消息与群聊 → 语音」卡片顶部新增「Breeze TTS 2 运行环境（本地语音合成）」面板：角标「已就绪 / 未安装 / 准备中… / 检测失败」，列出缺失项、预计体积与部署位置；未安装时显示「一键下载并部署」（有断点时为「继续下载并部署」）。
+  - **实时进度**：后台线程 + 150 ms 轮询刷新进度条（运行程序 + 模型整体进度）与状态文案，显示百分比、已下载/总量、速度、预计剩余时间、当前下载源；校验、解压、重试、取消、完成、失败均有对应提示；支持「取消下载」与「重新检测」。
+  - 部署完成后自动提示音色面板并刷新音色库；语音面板在未安装 Breeze 且读取失败时提示先去点「一键下载并部署」。
+  - 修复了后台线程结束后 Qt 销毁 `TaskThread` 导致再次点「继续下载并部署」抛 `RuntimeError` 的问题（统一 `_breeze_install_running()` 兜底）。
+- 测试：新增 `tests/test_breeze_setup.py`（14 项，本地 `http.server` mock，不联网）：状态检测、完整下载解压部署、只缺模型时跳过运行程序、已有 `.part` 时 Range 续传、首源 404/校验失败回退次源、全源失败报错、取消保留 `.part`、路径穿越跳过、磁盘不足拦截、格式化函数；全量 427 项通过。
+- 文档：更新 `docs/VOICE.md`、`readme.md`、`使用说明.md`、`CHANGELOG.md` 及 `release\` 同名副本；版本 4.9.3。
 ## v4.9.2 (2026年12月22日)
 - **修复设置页「撤销修改」确认弹窗点不动 / 关不掉（也影响保存提示等其它弹窗）**
   - 根因：`ui/main_window.py` 的 `_apply_native_frame()` 用 `SetWindowPos(..., SWP_FRAMECHANGED)` 刷新标题栏配色时缺少 `SWP_NOACTIVATE`，每次主窗口被激活都会把焦点抢回主窗口；而 `changeEvent` 在每次 `WindowActivate` 时又会重新排队 `_apply_native_frame()`，于是打开模态弹窗（如「撤销修改」确认框）后主窗口与弹窗反复抢焦点（数百次/秒），对话框上的真实鼠标点击被 Qt 丢弃，按钮和关闭全部无效。

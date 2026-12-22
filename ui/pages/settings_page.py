@@ -23,6 +23,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -2157,6 +2159,8 @@ class SettingsPage(QWidget):
         # 「自定义音色」下拉框由下方 _build_voice_panel 接管，不再生成普通输入框
         if group_id == "voice":
             planned.add("BREEZE_VOICE_ID")
+            # Breeze TTS 2 运行环境检测 + 一键下载部署（4.9.3）
+            layout.addWidget(self._build_breeze_setup_panel())
         for spec in plan.get("rows", ()):
             kind = spec[0]
             if kind == "toggle" and len(spec) >= 2 and spec[1] in fmap:
@@ -2593,6 +2597,408 @@ class SettingsPage(QWidget):
         self._refresh_moments_status()
 
     # ================================================================== life / global memory / friend accept (4.6.0)
+    # ================================================================== Breeze TTS 2 运行环境（4.9.3）
+    def _build_breeze_setup_panel(self) -> QWidget:
+        """「Breeze TTS 2 运行环境」面板：检测本地运行程序 / 模型，缺失时一键下载并部署（实时进度）。"""
+        frame = QFrame()
+        frame.setObjectName("sectionCard")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
+
+        self._breeze_install_thread: Any = None
+        self._breeze_cancel_event = threading.Event()
+        self._breeze_progress_state: dict[str, Any] = {}
+        self._breeze_status: dict[str, Any] = {}
+        self._breeze_poll_timer = QTimer(self)
+        self._breeze_poll_timer.setInterval(150)
+        self._breeze_poll_timer.timeout.connect(self._apply_breeze_progress)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(7)
+        head.addWidget(IconLabel("hard-drive", "secondary", 14), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(make_label("Breeze TTS 2 运行环境（本地语音合成）", "cardTitle"), 1)
+        self.breeze_badge_label = make_label("检测中…", "hint")
+        head.addWidget(self.breeze_badge_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(head)
+
+        self.breeze_detail_label = make_label("正在检测本地 Breeze TTS 2 运行环境…", "hint", wrap=True, selectable=True)
+        layout.addWidget(self.breeze_detail_label)
+
+        # 实时进度条（运行程序 + 模型整体进度，0~1000）
+        self.breeze_progress = QProgressBar()
+        self.breeze_progress.setRange(0, 1000)
+        self.breeze_progress.setValue(0)
+        self.breeze_progress.setTextVisible(False)
+        self.breeze_progress.setFixedHeight(6)
+        self.breeze_progress.setVisible(False)
+        layout.addWidget(self.breeze_progress)
+
+        self.breeze_status_label = make_label("", "hint", wrap=True, selectable=True)
+        self.breeze_status_label.setVisible(False)
+        layout.addWidget(self.breeze_status_label)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.breeze_install_btn = AppButton("一键下载并部署", "primary", icon_name="download", icon_tone="onAccent", icon_size=15, height=34)
+        self.breeze_install_btn.setToolTip(
+            "自动下载 Breeze TTS 2 运行程序（GitHub 发布包镜像）与模型 breeze-tts-2-q8_0.gguf（约 3.3 GB，魔搭镜像优先），"
+            "校验 SHA-256 后部署到数据目录 breeze\\；支持断点续传"
+        )
+        self.breeze_install_btn.clicked.connect(lambda _=False: self._start_breeze_install())
+        self.breeze_cancel_btn = AppButton("取消下载", "ghost", icon_name="x", icon_tone="secondary", icon_size=14, height=34)
+        self.breeze_cancel_btn.setVisible(False)
+        self.breeze_cancel_btn.clicked.connect(lambda _=False: self._cancel_breeze_install())
+        self.breeze_recheck_btn = AppButton("重新检测", "ghost", icon_name="refresh-cw", icon_tone="secondary", icon_size=14, height=34)
+        self.breeze_recheck_btn.setToolTip("重新检测本机是否已有 Breeze TTS 2 运行程序与模型")
+        self.breeze_recheck_btn.clicked.connect(lambda _=False: self._refresh_breeze_status())
+        row.addWidget(self.breeze_install_btn)
+        row.addWidget(self.breeze_cancel_btn)
+        row.addWidget(self.breeze_recheck_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        QTimer.singleShot(0, self._refresh_breeze_status)
+        return frame
+
+    def _breeze_installed(self) -> bool:
+        """当前是否已具备 Breeze TTS 2 运行环境（实时探测，不依赖缓存状态）。"""
+        try:
+            from app import breeze_setup
+
+            status = breeze_setup.breeze_install_status()
+            self._breeze_status = status
+            return bool(status.get("installed"))
+        except Exception:
+            return True
+
+    def _set_breeze_badge(self, text: str, tone: str = "hint") -> None:
+        label = getattr(self, "breeze_badge_label", None)
+        if label is None:
+            return
+        label.setText(str(text or ""))
+        colors = {"success": theme.c("success"), "warning": theme.c("warning"), "danger": theme.c("danger")}
+        color = colors.get(tone)
+        if color:
+            label.setStyleSheet(f"color: {color}; font-weight: 600;")
+        else:
+            label.setStyleSheet("")
+
+    def _set_breeze_status_text(self, text: str, *, error: bool = False) -> None:
+        label = getattr(self, "breeze_status_label", None)
+        if label is None:
+            return
+        text = str(text or "")
+        label.setText(text)
+        label.setObjectName("errorText" if error else "hint")
+        label.setVisible(bool(text))
+        repolish(label)
+
+    def _breeze_install_running(self) -> bool:
+        """后台部署线程是否仍在运行（线程结束后 Qt 会销毁 C++ 对象，这里统一兜底）。"""
+        thread = getattr(self, "_breeze_install_thread", None)
+        if thread is None:
+            return False
+        try:
+            return bool(thread.isRunning())
+        except RuntimeError:
+            self._breeze_install_thread = None
+            return False
+
+    def _refresh_breeze_status(self) -> None:
+        """检测本地 Breeze TTS 2 运行环境并刷新面板（下载进行中不打断）。"""
+        if self._breeze_install_running():
+            return
+        if not hasattr(self, "breeze_badge_label"):
+            return
+        try:
+            from app import breeze_setup
+
+            status = breeze_setup.breeze_install_status()
+        except Exception as exc:
+            self._set_breeze_badge("检测失败", "danger")
+            self.breeze_detail_label.setText(f"检测 Breeze TTS 2 运行环境失败：{exc}")
+            return
+        self._breeze_status = status
+        self._render_breeze_status(status)
+
+    def _render_breeze_status(self, status: dict[str, Any]) -> None:
+        from app import breeze_setup
+
+        installed = bool(status.get("installed"))
+        install_btn = getattr(self, "breeze_install_btn", None)
+        cancel_btn = getattr(self, "breeze_cancel_btn", None)
+        recheck_btn = getattr(self, "breeze_recheck_btn", None)
+        if installed:
+            self._set_breeze_badge("已就绪", "success")
+            model_name = str(status.get("model_name") or breeze_setup.MODEL_NAME)
+            model_size = ""
+            try:
+                model_path = Path(str(status.get("model") or ""))
+                if model_path.is_file():
+                    model_size = breeze_setup.format_size(model_path.stat().st_size)
+            except OSError:
+                pass
+            detail = f"已检测到本地 Breeze TTS 2：breeze-server.exe、libbreeze.dll 与模型 {model_name}"
+            if model_size:
+                detail += f"（{model_size}）"
+            detail += "。\n位置：" + str(status.get("dir") or "")
+            self.breeze_detail_label.setText(detail)
+            if install_btn is not None:
+                install_btn.setVisible(False)
+                install_btn.setEnabled(True)
+            if cancel_btn is not None:
+                cancel_btn.setVisible(False)
+            if recheck_btn is not None:
+                recheck_btn.setVisible(True)
+                recheck_btn.setEnabled(True)
+            progress = getattr(self, "breeze_progress", None)
+            if progress is not None:
+                progress.setVisible(False)
+            # 清掉旧的进度/错误文案（部署完成提示稍后由 done() 写入，不受影响）
+            status_label = getattr(self, "breeze_status_label", None)
+            if status_label is not None and status_label.text() and not status_label.text().startswith("部署完成"):
+                self._set_breeze_status_text("", error=False)
+            return
+
+        self._set_breeze_badge("未安装", "warning")
+        labels = "、".join(str(x) for x in (status.get("missing_labels") or [])) or "运行程序 / 模型"
+        rt_size = breeze_setup.format_size(status.get("runtime_size") or breeze_setup.RUNTIME_SIZE)
+        model_size = breeze_setup.format_size(status.get("model_size") or breeze_setup.MODEL_SIZE)
+        detail = (
+            f"未检测到 Breeze TTS 2 运行环境，缺少：{labels}。\n"
+            f"点「一键下载并部署」会自动下载运行程序（{breeze_setup.RUNTIME_VERSION} Windows x64 Vulkan，约 {rt_size}）"
+            f"和模型 {breeze_setup.MODEL_NAME}（约 {model_size}），校验 SHA-256 后部署到数据目录 breeze\\（运行程序走 GitHub 发布包镜像，"
+            "模型优先走魔搭镜像（国内高速））。下载过程实时显示进度，支持断点续传（取消或断网后下次接着下）。\n"
+            f"位置：{status.get('dir') or ''}"
+        )
+        self.breeze_detail_label.setText(detail)
+        if install_btn is not None:
+            install_btn.setVisible(True)
+            install_btn.setEnabled(True)
+            install_btn.setText("继续下载并部署" if status.get("has_partial") else "一键下载并部署")
+        if cancel_btn is not None:
+            cancel_btn.setVisible(False)
+        if recheck_btn is not None:
+            recheck_btn.setVisible(True)
+            recheck_btn.setEnabled(True)
+        if not status.get("enough_space", True):
+            self._set_breeze_status_text(
+                f"磁盘剩余空间不足：还需要约 {breeze_setup.format_size(status.get('need_bytes'))}，"
+                f"当前磁盘只剩 {breeze_setup.format_size(status.get('free_bytes'))}。请清理磁盘后点「重新检测」再试。",
+                error=True,
+            )
+        elif not self._breeze_install_running():
+            progress = getattr(self, "breeze_progress", None)
+            if progress is not None:
+                progress.setVisible(False)
+            # 检测到未安装时清掉旧的错误文案（保留正在下载时的进度文案）
+            if self.breeze_status_label.text().startswith("磁盘剩余空间不足"):
+                self._set_breeze_status_text("", error=False)
+
+    def _set_breeze_busy(self, busy: bool) -> None:
+        install_btn = getattr(self, "breeze_install_btn", None)
+        cancel_btn = getattr(self, "breeze_cancel_btn", None)
+        recheck_btn = getattr(self, "breeze_recheck_btn", None)
+        if busy:
+            if install_btn is not None:
+                install_btn.setVisible(False)
+                install_btn.setEnabled(False)
+            if cancel_btn is not None:
+                cancel_btn.setVisible(True)
+                cancel_btn.setEnabled(True)
+            if recheck_btn is not None:
+                recheck_btn.setEnabled(False)
+        else:
+            if cancel_btn is not None:
+                cancel_btn.setVisible(False)
+            if recheck_btn is not None:
+                recheck_btn.setEnabled(True)
+
+    def _start_breeze_install(self) -> None:
+        """一键下载并部署 Breeze TTS 2（后台线程 + 150ms 轮询实时刷新进度）。"""
+        if self._breeze_install_running():
+            return
+        try:
+            from app import breeze_setup
+        except Exception as exc:  # pragma: no cover
+            self._set_breeze_status_text(f"部署失败：无法加载下载模块（{exc}）", error=True)
+            return
+
+        status = getattr(self, "_breeze_status", {}) or {}
+        if status and not status.get("installed") and not status.get("enough_space", True):
+            self._set_breeze_status_text(
+                f"磁盘剩余空间不足：还需要约 {breeze_setup.format_size(status.get('need_bytes'))}，"
+                f"当前磁盘只剩 {breeze_setup.format_size(status.get('free_bytes'))}。请清理磁盘后点「重新检测」再试。",
+                error=True,
+            )
+            return
+
+        self._breeze_cancel_event = threading.Event()
+        self._breeze_progress_state = {
+            "phase": "",
+            "status": "starting",
+            "done": 0,
+            "total": 0,
+            "overall_done": 0,
+            "overall_total": 0,
+        }
+        self._set_breeze_busy(True)
+        self.breeze_progress.setValue(0)
+        self.breeze_progress.setVisible(True)
+        self._set_breeze_badge("准备中…", "secondary")
+        self._set_breeze_status_text("正在检查本地环境并准备下载 Breeze TTS 2 …", error=False)
+
+        cancel_event = self._breeze_cancel_event
+
+        def on_progress(info: dict[str, Any]) -> None:
+            # 后台线程写、UI 线程 150ms 轮询读取
+            self._breeze_progress_state.update(info)
+
+        def job() -> dict[str, Any]:
+            return breeze_setup.install_breeze_tts(progress=on_progress, cancel=cancel_event)
+
+        def done(result: Any) -> None:
+            self._breeze_poll_timer.stop()
+            self._breeze_progress_state = {}
+            self._set_breeze_busy(False)
+            data = result if isinstance(result, dict) else {}
+            self._breeze_status = data
+            self.breeze_progress.setVisible(False)
+            if data.get("cancelled"):
+                self._render_breeze_status(data)
+                self._set_breeze_status_text(
+                    "已取消下载：已下载的部分已经保留，下次点击「继续下载并部署」会从断点继续。",
+                    error=False,
+                )
+                return
+            self._render_breeze_status(data)
+            if data.get("installed"):
+                self._set_breeze_badge("已就绪", "success")
+                self._set_breeze_status_text(
+                    "部署完成：Breeze TTS 2 已就绪！点「试听所选音色」或「刷新音色库」时，如果 Breeze 服务未运行会自动拉起（首次加载模型约 1~2 分钟）。",
+                    error=False,
+                )
+                self._on_breeze_deployed()
+            else:
+                self._set_breeze_badge("未安装", "warning")
+                self._set_breeze_status_text("部署未完成：请检查上方缺失项后重试。", error=True)
+
+        def failed(message: str) -> None:
+            self._breeze_poll_timer.stop()
+            self._breeze_progress_state = {}
+            self._set_breeze_busy(False)
+            self.breeze_progress.setVisible(False)
+            try:
+                from app import breeze_setup as bs
+
+                st = bs.breeze_install_status()
+                self._breeze_status = st
+                self._render_breeze_status(st)
+            except Exception:
+                pass
+            self._set_breeze_status_text(f"部署失败：{message}", error=True)
+
+        self._breeze_install_thread = run_task(self, job, done, failed)
+        self._breeze_poll_timer.start()
+
+    def _cancel_breeze_install(self) -> None:
+        if not self._breeze_install_running():
+            return
+        self._breeze_cancel_event.set()
+        btn = getattr(self, "breeze_cancel_btn", None)
+        if btn is not None:
+            btn.setEnabled(False)
+        self._set_breeze_status_text("正在取消下载，请稍候…（已下载的部分会保留，下次从断点继续）", error=False)
+
+    def _apply_breeze_progress(self) -> None:
+        """把后台下载线程的最新进度实时渲染到进度条和文案（150ms 一次）。"""
+        state = getattr(self, "_breeze_progress_state", None) or {}
+        if not state:
+            return
+        try:
+            from app import breeze_setup
+        except Exception:
+            return
+        status = str(state.get("status") or "")
+        phase = str(state.get("phase") or "")
+        done = int(state.get("done") or 0)
+        total = int(state.get("total") or 0)
+        overall_done = int(state.get("overall_done") or 0)
+        overall_total = int(state.get("overall_total") or 0)
+        speed = float(state.get("speed") or 0.0)
+        source = str(state.get("source") or "")
+        note = str(state.get("note") or "")
+
+        if overall_total > 0:
+            frac = max(0.0, min(1.0, overall_done / float(overall_total)))
+            self.breeze_progress.setValue(int(round(frac * 1000)))
+        elif total > 0:
+            frac = max(0.0, min(1.0, done / float(total)))
+            self.breeze_progress.setValue(int(round(frac * 1000)))
+
+        phase_label = {"runtime": "运行程序", "model": "模型"}.get(phase, "文件")
+        if status == "starting":
+            if phase == "runtime":
+                text = f"准备下载 Breeze TTS 2 运行程序（{breeze_setup.RUNTIME_VERSION}，约 {breeze_setup.format_size(total or breeze_setup.RUNTIME_SIZE)}）…"
+            elif phase == "model":
+                text = f"运行程序已就绪，准备下载模型 {breeze_setup.MODEL_NAME}（{breeze_setup.format_size(total or breeze_setup.MODEL_SIZE)}，支持断点续传）…"
+            else:
+                text = "正在准备下载 Breeze TTS 2 运行环境…"
+        elif status == "downloading" and total > 0:
+            pct = int(done * 100 / total)
+            if phase == "runtime":
+                head = f"正在下载运行程序（{breeze_setup.RUNTIME_VERSION}，{breeze_setup.format_size(total)}）"
+            else:
+                head = f"正在下载模型 {breeze_setup.MODEL_NAME}（{breeze_setup.format_size(total)}，支持断点续传）"
+            parts = [f"{head}：{pct}%", f"{breeze_setup.format_size(done)} / {breeze_setup.format_size(total)}"]
+            if speed > 0:
+                parts.append(f"{breeze_setup.format_size(speed)}/s")
+                if speed > 32 * 1024 and total > done:
+                    parts.append(f"剩余约 {breeze_setup.format_duration((total - done) / speed)}")
+            if source:
+                parts.append(f"源：{source}")
+            text = " · ".join(parts)
+            if note:
+                text += "\n" + note
+        elif status == "retrying":
+            text = note or "下载中断，正在重试…"
+            if total > 0:
+                text += f"（{breeze_setup.format_size(done)} / {breeze_setup.format_size(total)}，{int(done * 100 / total)}%）"
+        elif status == "verifying":
+            if total > 0:
+                pct = int(done * 100 / total)
+                text = (
+                    f"正在校验{phase_label} SHA-256… {pct}%"
+                    f"（{breeze_setup.format_size(done)} / {breeze_setup.format_size(total)}，校验期间请稍候）"
+                )
+            else:
+                text = f"正在校验{phase_label} SHA-256…"
+        elif status == "extracting":
+            text = "正在解压运行程序并部署到数据目录 breeze\\ …"
+            self.breeze_progress.setValue(1000 if overall_total <= 0 else self.breeze_progress.value())
+        elif status == "cancelled":
+            text = "已取消下载"
+        else:
+            return
+        self._set_breeze_status_text(text, error=False)
+
+    def _on_breeze_deployed(self) -> None:
+        """部署完成后的联动：提示音色面板，并刷新音色库状态。"""
+        try:
+            if hasattr(self, "voice_status_label"):
+                self._set_voice_status(
+                    "Breeze TTS 2 已部署完成。点「刷新音色库」或「试听所选音色」会自动拉起 Breeze 服务（首次加载模型约 1~2 分钟）。"
+                )
+        except Exception:
+            pass
+        try:
+            QTimer.singleShot(0, lambda: self._refresh_voice_list(quiet=True))
+        except Exception:
+            pass
+
     # ================================================================== custom voice panel (4.9.1)
     def _build_voice_panel(self) -> QWidget:
         """「自定义音色」面板：选择 / 试听 / 新建（声音克隆）/ 删除 Breeze 音色库里的音色。"""
@@ -2817,10 +3223,16 @@ class SettingsPage(QWidget):
                 count_label.setText(f"音色库：{len(voices)} 个" if running else "音色库：服务未运行")
             if not running:
                 if not quiet or not was_ok:
-                    self._set_voice_status(
-                        "Breeze TTS 服务未运行，暂时读不到音色库。先启动 Bot（或点「试听 / 保存」时会按「自动启动 Breeze 服务」设置自动拉起），启动后点「刷新音色库」。",
-                        error=not quiet,
-                    )
+                    if not self._breeze_installed():
+                        self._set_voice_status(
+                            "未检测到 Breeze TTS 2 运行环境。请先在卡片顶部「Breeze TTS 2 运行环境」里点「一键下载并部署」，部署完成后再点「刷新音色库」。",
+                            error=not quiet,
+                        )
+                    else:
+                        self._set_voice_status(
+                            "Breeze TTS 服务未运行，暂时读不到音色库。先启动 Bot（或点「试听 / 保存」时会按「自动启动 Breeze 服务」设置自动拉起），启动后点「刷新音色库」。",
+                            error=not quiet,
+                        )
                 return
             if quiet and voices:
                 return
@@ -2906,7 +3318,13 @@ class SettingsPage(QWidget):
             self._voice_busy.discard("audition")
             if btn is not None:
                 btn.setEnabled(True)
-            self._set_voice_status(f"试听失败：{message}", error=True)
+            if self._breeze_installed():
+                self._set_voice_status(f"试听失败：{message}", error=True)
+            else:
+                self._set_voice_status(
+                    f"试听失败：{message}。未检测到 Breeze TTS 2 运行环境，请在卡片顶部「Breeze TTS 2 运行环境」点「一键下载并部署」。",
+                    error=True,
+                )
 
         self._voice_threads["audition"] = run_task(self, job, done, failed)
 
@@ -2983,7 +3401,14 @@ class SettingsPage(QWidget):
         def failed(message: str) -> None:
             self._voice_busy.discard("save")
             self.voice_save_btn.setEnabled(True)
-            self._set_voice_status(f"保存音色失败：{message}", error=True, target="save")
+            if self._breeze_installed():
+                self._set_voice_status(f"保存音色失败：{message}", error=True, target="save")
+            else:
+                self._set_voice_status(
+                    f"保存音色失败：{message}。未检测到 Breeze TTS 2 运行环境，请在卡片顶部「Breeze TTS 2 运行环境」点「一键下载并部署」。",
+                    error=True,
+                    target="save",
+                )
 
         self._voice_threads["save"] = run_task(self, job, done, failed)
 
@@ -4163,6 +4588,8 @@ class SettingsPage(QWidget):
         self.refresh_update_status()
         if hasattr(self, "_voice_combo"):
             self._refresh_voice_list(quiet=True)
+        if hasattr(self, "breeze_badge_label"):
+            self._refresh_breeze_status()
 
     # ================================================================== errors
     def _show_error(self, message: str) -> None:

@@ -7,7 +7,7 @@
 
 ![WeChatBot](assets/banner.png)
 
-![界面预览（4.9.2）](screenshots/overview.png)
+![界面预览（4.9.3）](screenshots/overview.png)
 
 ## 亮点
 
@@ -18,6 +18,7 @@
 - **支持最新版微信（4.2.x）**：4.5.0 起自动选择微信控制后端——旧版 4.1.2.x 继续用 `wxautox4_wechatbot`，**4.1.12+ / 最新 4.2.x 自动切换到 `wechatauto-replica`**（本地数据库轮询监听 + UIA/坐标-OCR 发送，无需降级微信）；本机已在微信 **4.2.1.56** 实测启动、监听、收发文本/图片、表情截图/识别、朋友圈发布、`/画图` 图片发送链路与安装版 Bot 启动。详见 [最新版微信兼容说明](docs/LATEST_WECHAT.md)。
 - **4.5.1 发送稳定性修复**：修复最新版微信下 UIA 回车异常导致文本消息“显示失败但实际已发出/重复发送”的问题——改为 UIA 打开/粘贴 + WinInput 回车 + 输入框清空/数据库回读确认；无法确认时禁止上层自动重试，避免重复消息。同时把 `uiautomation` 的原生 DLL 和其依赖的 `numpy` 打进安装包，修复冻结版 UIA 不可用、只能降级 OCR 导致发送很慢/失败的问题。
 - **4.9.0 语音功能（Breeze TTS）**：接入本机 Breeze TTS（合成）与 SenseVoice（识别）。微信里发 `/语音 文字` 即可发语音消息；「语音回复模式」设为“收到语音消息时 / 总是”时回复自动发成语音（失败回退文字）；收到的语音消息微信没转出文字时用 SenseVoice 本机识别；后台自动接听语音电话：点接听 → 播开场白 → 扬声器回环听对方说话 → DeepSeek 简短口语回复 → 合成语音经 VB-Cable 注入麦克风对讲。需要本机安装 VB-Audio Virtual Cable 与 Breeze/SenseVoice 资源，详见 [语音功能](docs/VOICE.md)。
+- **4.9.3 Breeze TTS 2 一键下载并部署（实时进度）**：设置 →「语音」卡片顶部新增「Breeze TTS 2 运行环境（本地语音合成）」面板，自动检测本地是否已有 `breeze-server.exe`、`libbreeze.dll` 与模型 `breeze-tts-2-q8_0.gguf`，缺失时点「一键下载并部署」即可自动下载运行程序（v0.1.7 Windows x64 Vulkan，约 70 MB，GitHub 发布包镜像自动回退）和模型（3.32 GB，魔搭 ModelScope 高速镜像优先、断点续传、SHA-256 校验）；**实时显示进度条、百分比、已下载/总量、速度、剩余时间与下载源**，支持取消（保留断点，下次点「继续下载并部署」接着下）；部署完成后音色库、试听、语音消息与语音电话直接可用，不用再手动放文件。
 - **4.9.2 修复设置页弹窗点不动 / 关不掉 + 永远提示「有未保存的修改」**：修复主窗口每次被激活都用 `SetWindowPos` 刷新标题栏配色、把焦点从模态弹窗（如设置页「撤销修改」确认框）抢回主窗口，导致主窗口与弹窗反复抢焦点、弹窗的「继续编辑 / 撤销修改 / 关闭」全部点不动的问题（刷新时带 `SWP_NOACTIVATE`，存在模态弹窗时不再重复刷新）；修复「启用语音识别（`ENABLE_VOICE_ASR`）」开关被误显示成文本框、设置页一直显示「● 有未保存的修改」且保存/撤销都清不掉的问题（同时为布尔字段加兜底渲染，以后误放也不会退化成文本框）。- **4.9.1 自定义音色（声音克隆）+ 语音电话实测修复**：语音设置卡片底部新增「自定义音色（Breeze 音色库）」面板——下拉选择 Breeze 音色库里保存的音色（`BREEZE_VOICE_ID`，留空仍按「语音描述」设计音色）、试听所选音色、用参考音频 WAV + 逐字稿新建克隆音色（`POST /v1/voices`，保存即生效并自动选中）、删除所选音色（确认后卸载并删除 `.breeze` 文件），语音消息与语音电话都会用所选音色；同时修复真实来电时来电托盘窗与主窗同名导致找不到「接听」、接听后未切换到通话窗的问题（实测真实来电接听 → 开场白 → 听对方说话 → 语音回复）。详见 [语音功能](docs/VOICE.md)。
 - **4.8.1 二维码恢复彩色**：官网与「关于」页的微信收款码（支持开发者）和加好友码均改为彩色显示，不再做黑白处理；收款码使用微信支付原始绿色卡片，加好友码恢复了彩色头像与微信绿色图标。其余网站/应用界面仍保持黑白 ChatGPT 风格。
 - **4.8.0 全局大脑与对话行动**：Bot 现在有一份跨聊天的实时“共同经历”（最近对话、计划、未完成约定、正在进行的行动），会真正听懂“发朋友圈 / 发九宫格 / 快发一个 / 你去发朋友圈”：直接复用已有自拍/风景发九宫格朋友圈；长耗时拍照可被“不用发给我 / 别发了 / 你去发朋友圈”在数秒内叫停或改道；“发九宫格给我”仍按发照片处理。清理了“不愿用 AI 生成自拍”等过时记忆冲突，并加入更自然的行为准则与主动消息续聊。详见 [全局大脑](docs/GLOBAL_BRAIN.md)。
@@ -41,7 +42,7 @@
 直接运行发布目录里的安装包：
 
 ```
-release\WeChatBot_Setup_4.9.2.exe
+release\WeChatBot_Setup_4.9.3.exe
 ```
 
 默认安装到 `%LOCALAPPDATA%\Programs\WeChatBot`（无需管理员权限）。首次启动会把安装包内附带的数据快照复制到 `%LOCALAPPDATA%\WeChatBot`，之后升级不覆盖数据。
@@ -66,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 构建产物：
 
 - `dist\WeChatBot.exe`：单文件桌面应用（含全部依赖与数据快照）。
-- `release\WeChatBot_Setup_4.9.2.exe`：安装包（Inno Setup 7）。
+- `release\WeChatBot_Setup_4.9.3.exe`：安装包（Inno Setup 7）。
 
 开发模式下数据仍沿用项目目录（`config.py`、`prompts/`、`CoreMemory/` 等）；语音资源（`breeze/`、`models/sense-voice/`）开发模式优先找项目根，找不到时回退 `%LOCALAPPDATA%\WeChatBot`（也可用 `WECHATBOT_BREEZE_DIR` / `WECHATBOT_SENSEVOICE_DIR` 指定）；打包运行时数据位于 `%LOCALAPPDATA%\WeChatBot`。可用环境变量 `WECHATBOT_DATA_DIR` 指定其他数据目录，`WECHATBOT_PORTABLE=1` 或可执行文件旁放置 `portable.flag` 启用便携模式（数据放在可执行文件同级的 `data/`）。
 
@@ -96,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 | `docs/` | 开发文档（Bot 修复清单、论坛后端接口说明、各版本验证记录） |
 | `legacy/` | 旧版 Web 配置器与批处理脚本归档（`templates/`、`Run.bat`、旧更新器、依赖 wheel 等），新版 App 不再使用 |
 | `config_editor.py`、`diagnostic_standalone/` | 旧版 Web 配置器与诊断工具；其中 `config_editor.py` 与诊断脚本同时是 `wxautox4_wechatbot` 授权校验所需的项目标记文件，保留在根目录 |
-| [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) | 最终安装包下载（当前 v4.9.2）；`screenshots/` 为界面截图，[使用说明](使用说明.md) 为使用手册 |
+| [GitHub Releases](https://github.com/YYPDKS1/WeChatBot-Desktop/releases) | 最终安装包下载（当前 v4.9.3）；`screenshots/` 为界面截图，[使用说明](使用说明.md) 为使用手册 |
 
 ## 支持开发者 / 联系开发者
 
