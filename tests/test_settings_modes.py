@@ -230,6 +230,7 @@ class SettingsPageModeUITests(unittest.TestCase):
         # default (普通): 常规字段可见、技术参数隐藏、生图卡片/自定义音色面板可见
         self.assertFalse(page._field_widgets["DEEPSEEK_API_KEY"].isHidden())
         self.assertFalse(page._field_widgets["BREEZE_CFG_SCALE"].isHidden())
+        self.assertFalse(page._field_widgets["REASONING_EFFORT"].isHidden())
         self.assertTrue(page._field_widgets["DEEPSEEK_BASE_URL"].isHidden())
         self.assertTrue(page._field_widgets["BREEZE_SERVER_URL"].isHidden())
         self.assertFalse(page._extra_mode_widgets["imagegen_card"][0].isHidden())
@@ -245,6 +246,7 @@ class SettingsPageModeUITests(unittest.TestCase):
         self.assertFalse(page._field_widgets["BREEZE_VOICE_INSTRUCTION"].isHidden())
         self.assertTrue(page._field_widgets["DEEPSEEK_BASE_URL"].isHidden())
         self.assertTrue(page._field_widgets["BREEZE_CFG_SCALE"].isHidden())
+        self.assertTrue(page._field_widgets["REASONING_EFFORT"].isHidden())
         self.assertTrue(page._field_widgets["BREEZE_VOICE_ID"].isHidden())
         self.assertFalse(page._model_card_widgets["chat"].isHidden())
         self.assertTrue(page._model_card_widgets["assistant"].isHidden())
@@ -275,6 +277,17 @@ class SettingsPageModeUITests(unittest.TestCase):
         self.assertFalse(page._extra_mode_widgets["reset_card"][0].isHidden())
         self.assertFalse(page._extra_mode_widgets["voice_panel"][0].isHidden())
         self._assert_mode_buttons(page, "专家")
+
+    def test_reasoning_effort_select_saves(self) -> None:
+        page = self._make_page()
+        binding = page._bindings.get("REASONING_EFFORT")
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding.getter(), "自动")
+        binding.setter("高")
+        self.assertTrue(page._is_dirty())
+        self.assertTrue(page._save(silent=True))
+        self.assertEqual(config_store.load_config()["REASONING_EFFORT"], "高")
+        self.assertEqual(config_store.get_model_settings("chat")["reasoning_effort"], "高")
 
     def test_voice_preset_buttons_fill_instruction_and_cfg(self) -> None:
         page = self._make_page()

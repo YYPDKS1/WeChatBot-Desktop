@@ -638,6 +638,7 @@ def get_model_settings(group: str = "chat") -> dict[str, Any]:
         "model": str(model or "").strip(),
         "temperature": cfg.get(temp_key, 0.7),
         "max_tokens": cfg.get(token_key, 2000),
+        "reasoning_effort": str(cfg.get("REASONING_EFFORT", "") or "").strip() if group == "chat" else "",
     }
 
 

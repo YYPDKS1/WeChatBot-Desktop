@@ -140,7 +140,10 @@ def chat_once(
             kwargs["max_tokens"] = int(token_limit)
         if timeout:
             kwargs["timeout"] = timeout
-        extra = deepseek_extra(settings.get("base_url"), model=settings.get("model"), tools=tools, thinking=thinking)
+        extra = deepseek_extra(
+            settings.get("base_url"), model=settings.get("model"), tools=tools,
+            thinking=thinking, reasoning_effort=settings.get("reasoning_effort"),
+        )
         if extra:
             kwargs["extra_body"] = extra
         completion = client.chat.completions.create(**kwargs)
@@ -175,7 +178,10 @@ def stream_chat(
         token_limit = settings.get("max_tokens") if max_tokens is None else max_tokens
         if token_limit:
             kwargs["max_tokens"] = int(token_limit)
-        extra = deepseek_extra(settings.get("base_url"), model=settings.get("model"), thinking=False)
+        extra = deepseek_extra(
+            settings.get("base_url"), model=settings.get("model"), thinking=False,
+            reasoning_effort=settings.get("reasoning_effort"),
+        )
         if extra:
             kwargs["extra_body"] = extra
         stream = client.chat.completions.create(**kwargs)

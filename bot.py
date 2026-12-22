@@ -2161,9 +2161,16 @@ def call_chat_api_with_retry(messages_to_send, user_id, max_retries=2, is_summar
         logger.warning(
             f"当前 API 地址 {call_base} / 模型 {call_model} 不支持 DeepSeek 服务端工具，已跳过 {[t.get('type') for t in call_tools]}"
         )
-    # DeepSeek 官方或 DeepSeek 模型（含本地 mock/代理）自动带 thinking disabled 与 tools；
-    # 其他自定义 provider 不发送这些字段（deepseek_extra 负责判断）。
-    extra_body = deepseek_extra(call_base, model=call_model, tools=effective_tools, thinking=False)
+    # DeepSeek 官方或 DeepSeek 模型（含本地 mock/代理）自动带 thinking 与 tools；
+    # 其他自定义 provider 不发送 DeepSeek 字段，但会按设置的推理等级发送 reasoning_effort。
+    try:
+        _reasoning_effort = get_dynamic_config('REASONING_EFFORT', '自动')
+    except Exception:
+        _reasoning_effort = ''
+    extra_body = deepseek_extra(
+        call_base, model=call_model, tools=effective_tools, thinking=False,
+        reasoning_effort=_reasoning_effort,
+    )
 
     attempt = 0
     while attempt <= max_retries:
@@ -4490,42 +4497,36 @@ def _wechat_listen_names():
     return names
 
 
-def _wechat_agent_post_moment(user_id, task_text='', *, text='', count=1, privacy=''):
+def _wechat_agent_post_moment(user_id, task_text='', *, text='', count=1, privacy='', fresh=False):
     """全局 Agent 的 post_moment 工具实现：文案 → 选图/补拍 → 发布 → 记录状态。
 
     与聊天发朋友圈（_handle_moments_chat_action）同一套流水线，只是不单独发 ack
-    （总结由 Agent 统一给出），并且文案可由模型直接指定。
+    （总结由 Agent 统一给出），并且所有内容都由 Agent 决定：
+      * count<=0：纯文字朋友圈（不带图片）；
+      * count==1：单图；count>=9：九宫格；
+      * fresh=True：不复用工作区已有照片，全部重新生成。
     """
     started = time.time()
     cfg = _moments_read_config()
     now_dt = datetime.now()
-    want_nine = int(count or 1) >= 9
+    try:
+        requested_count = int(count)
+    except Exception:
+        requested_count = 1
+    text_only = requested_count <= 0
+    want_nine = requested_count >= 9
+    fresh = bool(fresh)
     privacy_value = moments_api.normalize_privacy(
         privacy or cfg.get('privacy') or '公开', default=cfg.get('privacy') or '公开'
     )
-    request_text = str(task_text or '').strip() or '发一条朋友圈'
-
-    # 结合当前全局约定（上下文里在聊九宫格等）自动升级为九宫格（与聊天发朋友圈一致）
-    if not want_nine:
-        try:
-            facts_text = global_memory_api.format_global_memory_for_prompt(
-                GLOBAL_MEMORY_FILE, max_facts=20, max_chars=1200
-            ) or ''
-        except Exception:
-            facts_text = ''
-        try:
-            brain = global_brain_api.load_brain(GLOBAL_BRAIN_FILE)
-            if _should_promote_moments_nine(brain, request_text, facts_text):
-                want_nine = True
-                logger.info(f"全局 Agent 发朋友圈：结合当前全局约定升级为九宫格 - 用户 '{user_id}'")
-        except Exception as e:
-            logger.debug(f"全局 Agent 朋友圈九宫格判断失败（忽略）: {e}")
+    request_text = str(task_text or '').strip() or ('发一条纯文字朋友圈' if text_only else '发一条朋友圈')
 
     action_id = ''
     try:
         _action = global_brain_api.begin_action(
-            "moments", user_id, detail="发一条九宫格朋友圈" if want_nine else "发一条朋友圈",
-            count=9 if want_nine else 1, privacy=_brain_privacy(user_id), path=GLOBAL_BRAIN_FILE,
+            "moments", user_id,
+            detail=("发一条纯文字朋友圈" if text_only else ("发一条九宫格朋友圈" if want_nine else "发一条朋友圈")),
+            count=0 if text_only else (9 if want_nine else 1), privacy=_brain_privacy(user_id), path=GLOBAL_BRAIN_FILE,
         )
         action_id = str(_action.get("id") or "")
     except Exception as e:
@@ -4570,18 +4571,22 @@ def _wechat_agent_post_moment(user_id, task_text='', *, text='', count=1, privac
         _finish("canceled", "用户叫停")
         return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
 
-    # 2) 图片：复用工作区已有照片，不够再补拍/生成
-    try:
-        decision = {"count": 9 if want_nine else 1, "counts_explicit": False, "privacy": privacy_value}
-        images, selfie_count, landscape_count, reused, generated = _select_moments_assets(
-            user_id, decision, want_nine=want_nine, cleaned=request_text, cancel_check=_cancelled
-        )
-    except _GlobalActionCancelled:
-        _finish("canceled", "用户叫停")
-        return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
-    except Exception as e:
-        logger.error(f"全局 Agent 发朋友圈：准备图片失败 - 用户 '{user_id}': {e}", exc_info=True)
+    # 2) 图片：纯文字跳过；否则复用工作区已有照片（fresh=True 时不复用），不够再补拍/生成
+    if text_only:
         images, selfie_count, landscape_count, reused, generated = [], 0, 0, 0, 0
+    else:
+        try:
+            decision = {"count": 9 if want_nine else 1, "counts_explicit": True, "privacy": privacy_value}
+            images, selfie_count, landscape_count, reused, generated = _select_moments_assets(
+                user_id, decision, want_nine=want_nine, cleaned=request_text, cancel_check=_cancelled,
+                reuse_existing=not fresh,
+            )
+        except _GlobalActionCancelled:
+            _finish("canceled", "用户叫停")
+            return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
+        except Exception as e:
+            logger.error(f"全局 Agent 发朋友圈：准备图片失败 - 用户 '{user_id}': {e}", exc_info=True)
+            images, selfie_count, landscape_count, reused, generated = [], 0, 0, 0, 0
     if _cancelled():
         _finish("canceled", "用户叫停")
         return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
@@ -4616,14 +4621,14 @@ def _wechat_agent_post_moment(user_id, task_text='', *, text='', count=1, privac
             _replace_photo_promise_facts(f"{selfie_count + landscape_count}张")
         except Exception as e:
             logger.debug(f"替换拍照承诺记忆失败（忽略）: {e}")
-    _finish("done", f"已发布 {len(images)} 张图朋友圈")
+    _finish("done", "已发布纯文字朋友圈" if not images else f"已发布 {len(images)} 张图朋友圈")
     logger.info(
-        f"⏱ 全局 Agent 发朋友圈完成 - 用户 '{user_id}': {len(images)} 张图，复用 {reused}，新生成 {generated}，"
-        f"耗时 {time.time() - started:.2f}s"
+        f"⏱ 全局 Agent 发朋友圈完成 - 用户 '{user_id}': {len(images)} 张图（纯文字={text_only}，fresh={fresh}），"
+        f"复用 {reused}，新生成 {generated}，耗时 {time.time() - started:.2f}s"
     )
     return {
         "ok": True, "text": moment_text, "images": len(images), "privacy": privacy_value,
-        "selfie": selfie_count, "landscape": landscape_count,
+        "selfie": selfie_count, "landscape": landscape_count, "text_only": text_only,
     }
 
 
@@ -4632,8 +4637,8 @@ def _wechat_agent_gateway(user_id, *, listen_names=None, workspace=None):
     wx_obj = globals().get('wx')
     names = list(listen_names) if listen_names is not None else _wechat_listen_names()
 
-    def _publish_moment(text, privacy, count, task_text):
-        return _wechat_agent_post_moment(user_id, task_text, text=text, count=count, privacy=privacy)
+    def _publish_moment(text, privacy, count, task_text, fresh=False):
+        return _wechat_agent_post_moment(user_id, task_text, text=text, count=count, privacy=privacy, fresh=fresh)
 
     def _send_voice(chat_name, text):
         try:
@@ -5414,9 +5419,11 @@ def _generate_missing_photos(ws, prompts, *, user_id, cleaned, history, cancel_c
     return results
 
 
-def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_check):
+def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_check, reuse_existing=True):
     """Pick/reuse workspace photos for a Moments post; generate only what is missing.
 
+    ``reuse_existing=False``（Agent 的 fresh=True）时完全不使用工作区旧照片，
+    全部按目标数量重新生成。
     Returns (images, selfie_count, landscape_count, reused, generated).
     """
     ws, selfies, landscapes = _collect_workspace_photos(user_id)
@@ -5447,8 +5454,8 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
             target_l -= trim_l
             overflow -= trim_l
             target_s -= min(overflow, max(0, target_s - 1))
-        chosen_s = selfies[:target_s]
-        chosen_l = landscapes[:target_l]
+        chosen_s = selfies[:target_s] if reuse_existing else []
+        chosen_l = landscapes[:target_l] if reuse_existing else []
         need_s = max(0, target_s - len(chosen_s))
         need_l = max(0, target_l - len(chosen_l))
         if need_s or need_l:
@@ -5466,7 +5473,7 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
             generated_l = [str(r.get("path")) for r in generated if r.get("orientation") != "portrait"]
             chosen_s.extend(generated_s[:need_s])
             chosen_l.extend(generated_l[:need_l])
-            if len(chosen_s) + len(chosen_l) < 9:
+            if reuse_existing and len(chosen_s) + len(chosen_l) < 9:
                 # If some generations failed, fill from any remaining existing photos.
                 remaining = selfies[len(chosen_s):] + landscapes[len(chosen_l):]
                 for path in remaining:
@@ -5478,12 +5485,13 @@ def _select_moments_assets(user_id, decision, *, want_nine, cleaned, cancel_chec
                         chosen_l.append(path)
         images = (chosen_s[:target_s] + chosen_l[:target_l])[:9]
         return images, len(chosen_s[:target_s]), len(chosen_l[:target_l]), len(images) - len(generated), len(generated)
-    # Single-image Moment: reuse the latest landscape/selfie, or generate one.
+    # Single-image Moment: reuse the latest landscape/selfie (unless fresh), or generate one.
     chosen = []
-    if landscapes:
-        chosen = [landscapes[0]]
-    elif selfies:
-        chosen = [selfies[0]]
+    if reuse_existing:
+        if landscapes:
+            chosen = [landscapes[0]]
+        elif selfies:
+            chosen = [selfies[0]]
     if not chosen:
         if cancel_check():
             raise _GlobalActionCancelled("用户叫停")
@@ -5540,10 +5548,11 @@ def _handle_global_brain_action(user_id, sender_name, username, merged_message):
     action = str((decision or {}).get("action") or "none")
     if action == "moments":
         logger.info(
-            f"全局行动：识别为发朋友圈（count={decision.get('count')}，自拍={decision.get('selfie_count')}，"
-            f"风景={decision.get('landscape_count')}，原因={decision.get('reason')}）- 用户 '{user_id}'"
+            f"全局行动：识别为发朋友圈（由全局 Agent 自己决定文案/图片/可见范围，原判定={decision.get('reason')}）"
+            f" - 用户 '{user_id}'"
         )
-        return _handle_moments_chat_action(user_id, sender_name, username, merged_message, decision)
+        cleaned = workspace_agent.strip_chat_envelope(merged_message) or str(merged_message or '').strip()
+        return _run_wechat_agent_task(user_id, sender_name, username, merged_message, cleaned, store_round=True)
     if action == "photos":
         logger.debug(f"全局行动：识别为发照片/自拍，继续原有拍照发送流程 - 用户 '{user_id}'")
     return None

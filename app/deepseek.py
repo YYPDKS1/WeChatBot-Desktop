@@ -29,6 +29,23 @@ WEB_SEARCH_TOOL: dict[str, str] = {"type": "deepseek_web_search"}
 READ_URL_TOOL: dict[str, str] = {"type": "deepseek_read_url"}
 SERVER_TOOL_TYPES: tuple[str, ...] = ("deepseek_web_search", "deepseek_read_url")
 
+# 推理等级（4.10.0 设置页「推理等级」）：自动 / 关闭 / 低 / 中 / 高
+REASONING_EFFORT_OPTIONS: tuple[str, ...] = ("自动", "关闭", "低", "中", "高")
+DEFAULT_REASONING_EFFORT = "自动"
+_REASONING_ALIASES: dict[str, str] = {
+    "": "", "auto": "", "default": "", "自动": "", "默认": "",
+    "off": "off", "none": "off", "disable": "off", "disabled": "off", "关闭": "off", "关": "off",
+    "minimal": "low", "min": "low", "low": "low", "低": "low",
+    "medium": "medium", "mid": "medium", "中": "medium", "中等": "medium",
+    "high": "high", "高": "high",
+}
+
+
+def normalize_reasoning_effort(value: Any) -> str:
+    """把配置值规范化为 ``""``（自动）/``off``/``low``/``medium``/``high``。"""
+    text = str(value or "").strip().lower()
+    return _REASONING_ALIASES.get(text, "")
+
 
 def is_deepseek_base(base_url: Any) -> bool:
     """Return True when *base_url* points at DeepSeek's official API."""
@@ -95,19 +112,31 @@ def deepseek_extra(
     model: Any = None,
     tools: Iterable[dict[str, Any]] | None = None,
     thinking: bool = False,
+    reasoning_effort: Any = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the ``extra_body`` payload for DeepSeek official endpoints.
+    """Build the ``extra_body`` payload for DeepSeek official / OpenAI-compatible endpoints.
 
-    For non-DeepSeek/custom providers only *extra* is returned unchanged so the
-    caller can keep using other OpenAI-compatible endpoints if they choose one.
+    * DeepSeek 官方/DeepSeek 模型：发送 ``thinking``（``enabled``/``disabled``）与
+      服务端工具；``reasoning_effort`` 为关闭→disabled，低/中/高→enabled，自动→沿用
+      调用方的 ``thinking``（默认关闭）。
+    * 其他 OpenAI 兼容服务商：``reasoning_effort`` 为低/中/高→发送同名顶层字段
+      （``low``/``medium``/``high``），关闭→``none``，自动→不发送（保留服务商默认）。
     """
     body: dict[str, Any] = {}
+    effort = normalize_reasoning_effort(reasoning_effort)
     if uses_deepseek_features(base_url, model):
-        body["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        enabled = bool(thinking) or effort in ("low", "medium", "high")
+        if effort == "off":
+            enabled = False
+        body["thinking"] = {"type": "enabled" if enabled else "disabled"}
         tool_list = [dict(t) for t in (tools or []) if isinstance(t, dict)]
         if tool_list:
             body["tools"] = tool_list
+    elif effort in ("low", "medium", "high"):
+        body["reasoning_effort"] = effort
+    elif effort == "off":
+        body["reasoning_effort"] = "none"
     if extra:
         body.update(extra)
     return body

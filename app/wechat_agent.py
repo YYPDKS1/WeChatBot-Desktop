@@ -2,9 +2,10 @@
 """WeChat global agent (4.10.0).
 
 The *global agent* lets the bot act across the whole WeChat account like a
-real person: look at chats, read history, search contacts, relay text / image
-/ voice messages to the other chats in the listening list (``LISTEN_LIST``),
-post Moments, accept friend requests, start a voice call or remember facts.
+real person: look at chats, read history, search any contact / group, relay
+text / image / voice messages to anyone, post Moments (pure text / single /
+nine-grid, fresh photos or reused), accept friend requests, start a voice
+call or remember facts.
 
 It is a DeepSeek function-calling loop (same style as
 :mod:`app.workspace_agent`) driven by :class:`WeChatGateway`, a thin adapter
@@ -12,9 +13,9 @@ over the live ``wxbot`` WeChat client plus callbacks supplied by ``bot.py``
 (Moments publishing, Breeze TTS voice sending, global memory, ComfyUI image
 generation).
 
-All *sending* operations are restricted to the listening list chats plus the
-current chat; anything else is rejected with a friendly error so the agent
-can never message strangers by accident.
+There is no target whitelist and no fixed send / tool-call / round limit:
+the model itself decides what to do, how many steps it needs and when the
+task is finished.
 """
 from __future__ import annotations
 
@@ -31,14 +32,10 @@ from app import model_providers
 from app.config_store import get_model_settings
 from app.deepseek import deepseek_extra
 
-DEFAULT_MAX_ROUNDS = 8
-MAX_TOOL_CALLS = 40
-MAX_TOOL_RESULT_CHARS = 6000
+DEFAULT_MAX_ROUNDS = 0  # 0 = 不限制轮数，由模型自己决定何时结束
+MAX_TOOL_RESULT_CHARS = 12000
 MAX_CONTEXT_MESSAGES = 8
 MAX_CONTEXT_CHARS = 1500
-MAX_MESSAGE_CHARS = 800
-MAX_VOICE_CHARS = 300
-MAX_SEND_ACTIONS = 12
 MAX_IMAGE_PROMPT_CHARS = 600
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 
@@ -219,13 +216,17 @@ def is_global_request(text: str, *, listen_names: Iterable[str] = (), current_ch
 # --------------------------------------------------------------------------- system prompt / hint
 GLOBAL_AGENT_HINT = (
     "\n\n【全局操作能力（全局 Agent）】你可以把任务交给「全局 Agent」，像真人一样在整个微信里替用户办事："
-    "给监听列表里的联系人或群发文字消息、语音消息、图片，发朋友圈，查看聊天记录/会话列表/联系人，"
-    "查看朋友圈互动，通过好友申请，打语音电话，记录全局记忆。\n"
+    "给任意联系人或群发文字消息、语音消息、图片，发朋友圈（纯文字 / 单图 / 九宫格，可重新生成照片不复用旧图），"
+    "查看聊天记录/会话列表/联系人，查看朋友圈互动，通过好友申请，打语音电话，记录全局记忆。"
+    "没有对象限制，也没有发送次数/步数限制。\n"
     "只要用户是在让你去做这类事情（例如让你转告/通知另一个人、给某人发消息/语音/图片、发朋友圈、"
     "看看谁找过你、翻聊天记录、通过好友申请、给谁打语音电话等），而你的文字回复本身完不成，"
     "就必须在回复开头单独一行写：[全局: 具体要做的任务]。系统会真正执行，然后把结果告诉你。\n"
     "重要：这是“真的去做”，不是嘴上答应。比如上一句刚聊到朋友圈、用户说“试着发一条/发吧/嗯嗯发吧”，"
-    "就要写 [全局: 发一条朋友圈]（上下文是九宫格就说 [全局: 发九宫格朋友圈]），绝不能只回一句“发了”而不写标记。\n"
+    "就要写 [全局: 发一条朋友圈]（上下文是九宫格就说 [全局: 发九宫格朋友圈]）；"
+    "用户说“发纯文字朋友圈 / 不要带图片 / 不要配图”就写 [全局: 发一条纯文字朋友圈，不要配图]；"
+    "用户说“不要用之前的照片 / 不要重复使用 / 重新生成”就写 [全局: 发朋友圈，重新生成照片，不要复用旧图]。"
+    "绝不能只回一句“发了”而不写标记。\n"
     "注意：普通聊天不要写这个标记；一次只写一个；带标记时可以只写标记，也可以在前面写一句自然的回应；"
     "不要假装已经完成，执行结果由系统处理。"
 )
@@ -333,7 +334,7 @@ class WeChatGateway:
 
     # ------------------------------------------------------------- targets
     def allowed_targets(self) -> list[str]:
-        """Chats the agent may send to: the listening list + the current chat."""
+        """监听列表里的常聊对象 + 当前聊天（仅作参考/列会话用，不再是发送白名单）。"""
         out = list(self.listen_chats)
         if self.current_chat and self.current_chat not in out:
             out.append(self.current_chat)
@@ -392,7 +393,7 @@ class WeChatGateway:
         return ""
 
     def _resolve_target(self, chat: str) -> tuple[str, str]:
-        """Map a chat name/id to an allowed target.  Returns ``(target, error)``."""
+        """Map a chat name/id to any contact/group in the account.  Returns ``(target, error)``."""
         raw = str(chat or "").strip()
         if raw in _SPECIAL_CURRENT:
             raw = self.current_chat
@@ -402,25 +403,68 @@ class WeChatGateway:
         for name in allowed:
             if raw == name:
                 return name, ""
-        # username → display name
+        # username → display name（监听列表对象）
         try:
             for name in allowed:
                 if self._resolve_username(name) == raw:
                     return name, ""
         except Exception:
             pass
-        # unique fuzzy match (e.g. 用户说 "333" / 名字带后缀)
-        fuzzy = [name for name in allowed if raw in name or name in raw]
-        if len(fuzzy) == 1:
-            return fuzzy[0], ""
-        return "", (
-            f"「{raw}」不在监听列表里，不能给它发送消息或执行操作。"
-            f"可以操作的对象：{'、'.join(allowed) if allowed else '（监听列表为空）'}"
-        )
+        # 任意联系人或群：先按 username / 精确昵称解析
+        uname = ""
+        try:
+            uname = self._resolve_username(raw)
+        except Exception:
+            uname = ""
+        if uname:
+            display = self._nickname(uname) or raw
+            return display, ""
+        # 全局搜索整个通讯录与群聊：精确匹配优先，其次模糊匹配（唯一才用）
+        exact: list[str] = []
+        fuzzy: list[str] = []
+        db = self._db()
+        if db is not None:
+            try:
+                for hit in db.search_contact(raw) or []:
+                    if not isinstance(hit, Mapping):
+                        continue
+                    remark = str(hit.get("remark") or "").strip()
+                    nick = str(hit.get("nick_name") or "").strip()
+                    display = remark or nick
+                    if not display:
+                        continue
+                    bucket = exact if raw in (remark, nick) else fuzzy
+                    if display not in bucket:
+                        bucket.append(display)
+            except Exception:
+                pass
+            try:
+                for group in db.get_groups() or []:
+                    if not isinstance(group, Mapping):
+                        continue
+                    gname = str(group.get("name") or "").strip()
+                    if not gname or raw not in gname:
+                        continue
+                    bucket = exact if raw == gname else fuzzy
+                    if gname not in bucket:
+                        bucket.append(gname)
+            except Exception:
+                pass
+        pool = exact or fuzzy
+        if len(pool) == 1:
+            return pool[0], ""
+        if len(pool) > 1:
+            return "", (
+                f"「{raw}」匹配到多个联系人或群：{'、'.join(pool[:8])}，"
+                "请先在 find_contact 里确认清楚要发给谁。"
+            )
+        if raw.startswith(("wxid_", "gh_")) or raw.endswith("@chatroom") or raw == "filehelper":
+            return raw, ""
+        return "", f"找不到微信联系人/群「{raw}」，请先用 find_contact 或 list_chats 确认对象名称。"
 
     # ------------------------------------------------------------- read tools
-    def list_chats(self, include_others: bool = False, unread_only: bool = False, limit: int = 20) -> dict[str, Any]:
-        limit = _int_arg(limit, 20, 1, 50)
+    def list_chats(self, include_others: bool = True, unread_only: bool = False, limit: int = 30) -> dict[str, Any]:
+        limit = _int_arg(limit, 30, 1, 200)
         db = self._db()
         sessions: list[dict[str, Any]] = []
         if db is not None:
@@ -435,6 +479,7 @@ class WeChatGateway:
 
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
+        seen_names: set[str] = set()
         for name in self.allowed_targets():
             uname = ""
             try:
@@ -454,6 +499,7 @@ class WeChatGateway:
             }
             items.append(item)
             seen.add(uname or f"name:{name}")
+            seen_names.add(name)
         if include_others:
             for row in sessions:
                 uname = str(row.get("username") or "")
@@ -461,6 +507,9 @@ class WeChatGateway:
                     continue
                 display = self._nickname(uname)
                 if not display:
+                    continue
+                if display in seen_names or display in self.allowed_targets():
+                    seen.add(uname)
                     continue
                 if uname.startswith("gh_"):
                     ctype = "公众号"
@@ -479,6 +528,7 @@ class WeChatGateway:
                     "last_summary": str(row.get("summary") or "")[:80],
                 })
                 seen.add(uname)
+                seen_names.add(display)
         if unread_only:
             items = [it for it in items if int(it.get("unread") or 0) > 0]
         return {"ok": True, "chats": items[:limit], "listen_list": self.allowed_targets()}
@@ -489,12 +539,12 @@ class WeChatGateway:
             target = self.current_chat
         if not target:
             return {"ok": False, "error": "缺少会话名（chat）"}
-        limit = _int_arg(limit, 20, 1, 50)
+        limit = _int_arg(limit, 20, 1, 200)
         fn = getattr(self.wx, "GetHistoryText", None)
         if not callable(fn):
             return {"ok": False, "error": "当前微信后端不支持读取聊天记录"}
         try:
-            username, text = fn(target, limit=limit, max_chars=2400)
+            username, text = fn(target, limit=limit, max_chars=20000)
         except Exception as exc:
             return {"ok": False, "error": f"读取聊天记录失败：{type(exc).__name__}: {exc}"}
         if not username:
@@ -520,7 +570,7 @@ class WeChatGateway:
         db = self._db()
         if db is not None:
             try:
-                for hit in (db.search_contact(kw) or [])[:10]:
+                for hit in (db.search_contact(kw) or [])[:50]:
                     if not isinstance(hit, Mapping):
                         continue
                     name = str(hit.get("remark") or hit.get("nick_name") or hit.get("username") or "").strip()
@@ -552,7 +602,7 @@ class WeChatGateway:
                     seen_names.add(gname)
             except Exception:
                 pass
-        return {"ok": True, "results": results[:15], "listen_list": allowed}
+        return {"ok": True, "results": results[:50], "listen_list": allowed}
 
     def get_moments(self, contact: str = "", limit: int = 5) -> dict[str, Any]:
         fn = getattr(self.wx, "GetMoments", None)
@@ -562,7 +612,7 @@ class WeChatGateway:
         if who in _SPECIAL_CURRENT:
             who = None
         try:
-            feeds = fn(who=who, limit=_int_arg(limit, 5, 1, 20)) or []
+            feeds = fn(who=who, limit=_int_arg(limit, 5, 1, 50)) or []
         except Exception as exc:
             return {"ok": False, "error": f"读取朋友圈失败：{type(exc).__name__}: {exc}"}
         out = []
@@ -586,7 +636,7 @@ class WeChatGateway:
         if not callable(fn):
             return {"ok": False, "error": "当前微信后端不支持读取朋友圈互动"}
         try:
-            rows = fn(only_unread=bool(unread_only), limit=_int_arg(limit, 20, 1, 50)) or []
+            rows = fn(only_unread=bool(unread_only), limit=_int_arg(limit, 20, 1, 200)) or []
         except Exception as exc:
             return {"ok": False, "error": f"读取朋友圈互动失败：{type(exc).__name__}: {exc}"}
         out = []
@@ -614,8 +664,6 @@ class WeChatGateway:
         msg = str(text or "").strip()
         if not msg:
             return {"ok": False, "error": "消息内容为空"}
-        if len(msg) > MAX_MESSAGE_CHARS:
-            return {"ok": False, "error": f"消息太长（最多 {MAX_MESSAGE_CHARS} 字）"}
         fn = getattr(self.wx, "SendMsg", None)
         if not callable(fn):
             return {"ok": False, "error": "当前微信后端不支持发送消息"}
@@ -635,8 +683,6 @@ class WeChatGateway:
         content = str(text or "").strip()
         if not content:
             return {"ok": False, "error": "语音内容为空"}
-        if len(content) > MAX_VOICE_CHARS:
-            content = content[:MAX_VOICE_CHARS]
         if self._send_voice_fn is None:
             return {"ok": False, "error": "语音发送不可用（未配置 Breeze TTS）"}
         try:
@@ -703,15 +749,21 @@ class WeChatGateway:
             return {"ok": False, "error": f"微信发送图片失败：{detail[:120] or '未确认成功'}"}
         return {"ok": True, "chat": target, "type": "图片", "file": os.path.basename(path)}
 
-    def post_moment(self, text: str = "", count: int = 1, privacy: str = "", task_text: str = "") -> dict[str, Any]:
+    def post_moment(
+        self,
+        text: str = "",
+        count: int = 1,
+        privacy: str = "",
+        task_text: str = "",
+        fresh: bool = False,
+    ) -> dict[str, Any]:
         if self._publish_moment_fn is None:
             return {"ok": False, "error": "发朋友圈不可用"}
+        n = _int_arg(count, 1, 0, 9)
         try:
-            n = _int_arg(count, 1, 1, 9)
-        except Exception:
-            n = 1
-        try:
-            result = self._publish_moment_fn(str(text or ""), str(privacy or ""), n, str(task_text or ""))
+            result = self._publish_moment_fn(
+                str(text or ""), str(privacy or ""), n, str(task_text or ""), bool(fresh),
+            )
         except Exception as exc:
             return {"ok": False, "error": f"发朋友圈异常：{type(exc).__name__}: {str(exc)[:160]}"}
         if not isinstance(result, Mapping):
@@ -722,9 +774,11 @@ class WeChatGateway:
                 "type": "朋友圈",
                 "text": str(result.get("text") or "")[:200],
                 "images": int(result.get("images") or 0),
+                "text_only": bool(result.get("text_only")) or int(result.get("images") or 0) == 0,
                 "privacy": str(result.get("privacy") or "公开"),
                 "selfie": int(result.get("selfie") or 0),
                 "landscape": int(result.get("landscape") or 0),
+                "fresh": bool(fresh),
             }
         return {"ok": False, "error": str(result.get("error") or "朋友圈发布失败")[:200]}
 
@@ -743,12 +797,12 @@ class WeChatGateway:
             return {"ok": False, "error": "微信未能发起语音通话（窗口状态或对方不允许）"}
         return {"ok": True, "chat": target, "type": "语音通话"}
 
-    def accept_friend_requests(self, max_accept: int = 5) -> dict[str, Any]:
+    def accept_friend_requests(self, max_accept: int = 50) -> dict[str, Any]:
         fn = getattr(self.wx, "AcceptFriendRequests", None)
         if not callable(fn):
             return {"ok": False, "error": "当前微信后端不支持通过好友申请"}
         try:
-            resp = fn(max_accept=_int_arg(max_accept, 5, 1, 10), dry_run=False)
+            resp = fn(max_accept=_int_arg(max_accept, 50, 1, 1000), dry_run=False)
         except Exception as exc:
             return {"ok": False, "error": f"处理好友申请失败：{type(exc).__name__}: {str(exc)[:120]}"}
         data: Mapping[str, Any] = {}
@@ -795,33 +849,33 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_chats",
         "description": (
-            "查看微信会话列表：默认返回监听列表里的聊天对象（含未读数、最后一条消息摘要与时间），"
-            "加 include_others=true 可查看其他最近会话。给某人发消息前可先用它确认对象。"
+            "查看微信会话列表：默认返回全部最近会话（含监听列表对象、其他好友/群、未读数、最后一条消息摘要与时间）。"
+            "给某人发消息前可先用它确认对象。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "include_others": {"type": "boolean", "description": "是否包含不在监听列表里的其他会话，默认 false"},
+                "include_others": {"type": "boolean", "description": "是否包含不在监听列表里的其他会话，默认 true"},
                 "unread_only": {"type": "boolean", "description": "只看有未读消息的会话，默认 false"},
-                "limit": {"type": "integer", "description": "最多返回多少个会话，默认 20"},
+                "limit": {"type": "integer", "description": "最多返回多少个会话，默认 30，最多 200"},
             },
         },
     },
     {
         "name": "get_chat_history",
-        "description": "读取某个会话最近的聊天记录（文本）。chat 可填监听列表里的联系人/群名，或「当前聊天」。",
+        "description": "读取任意会话最近的聊天记录（文本）。chat 可填联系人/群名、「当前聊天」或 username。",
         "parameters": {
             "type": "object",
             "properties": {
                 "chat": {"type": "string", "description": "会话名（联系人/群名），或「当前聊天」"},
-                "limit": {"type": "integer", "description": "读取最近多少条消息，默认 20，最多 50"},
+                "limit": {"type": "integer", "description": "读取最近多少条消息，默认 20，最多 200"},
             },
             "required": ["chat"],
         },
     },
     {
         "name": "find_contact",
-        "description": "按昵称/备注/微信号/群名搜索联系人和群聊，并标明是否在监听列表里（只有监听列表里的对象可以发消息）。",
+        "description": "按昵称/备注/微信号/群名搜索整个微信的联系人和群聊，并标明是否在监听列表里。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -832,7 +886,7 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "send_message",
-        "description": "给监听列表里的联系人或群（或「当前聊天」）发送一条文字消息。用户让你转告/通知别人时使用。",
+        "description": "给任意联系人或群（或「当前聊天」）发送一条文字消息。用户让你转告/通知别人时使用。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -844,12 +898,12 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "send_voice",
-        "description": "用本地 Breeze TTS 合成语音，并用当前音色给指定聊天发送一条微信语音消息。",
+        "description": "用本地 Breeze TTS 合成语音，并用当前音色给任意联系人或群发送一条微信语音消息。",
         "parameters": {
             "type": "object",
             "properties": {
                 "chat": {"type": "string", "description": "目标联系人/群名，或「当前聊天」"},
-                "text": {"type": "string", "description": "要朗读的语音内容（口语化、简短，最多约 300 字）"},
+                "text": {"type": "string", "description": "要朗读的语音内容（口语化、自然）"},
             },
             "required": ["chat", "text"],
         },
@@ -873,15 +927,18 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "post_moment",
         "description": (
-            "发一条朋友圈：text 可传用户指定的文案（不传则自动生成）；count=9 发九宫格（复用工作区照片，不够自动补拍），"
-            "默认 count=1；privacy 可传「公开」或「仅自己可见」。"
+            "发一条朋友圈：text 可传用户指定的文案（不传则自动生成）；"
+            "count=0 发纯文字朋友圈（不带图片），count=1 单图（默认），count=9 九宫格；"
+            "fresh=true 表示全部重新生成新照片、不复用工作区已有旧照片（用户说不要用之前的照片/不要重复使用/重新生成/重新拍时必须传 true）；"
+            "privacy 可传「公开」或「仅自己可见」。用户的每一条要求（纯文字、不要图片、重新生成、几张图、可见范围）都必须照做。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "可选：朋友圈文案；留空则自动生成"},
-                "count": {"type": "integer", "description": "图片数量：1（默认）或 9（九宫格）"},
+                "count": {"type": "integer", "description": "图片数量：0=纯文字不带图，1=单图（默认），9=九宫格"},
                 "privacy": {"type": "string", "description": "可见范围：公开（默认）/ 仅自己可见"},
+                "fresh": {"type": "boolean", "description": "是否重新生成全部照片（不复用旧图），默认 false"},
             },
         },
     },
@@ -892,7 +949,7 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "contact": {"type": "string", "description": "可选：联系人名；留空看自己的朋友圈"},
-                "limit": {"type": "integer", "description": "最多几条，默认 5"},
+                "limit": {"type": "integer", "description": "最多几条，默认 5，最多 50"},
             },
         },
     },
@@ -903,13 +960,13 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "unread_only": {"type": "boolean", "description": "只看未读的，默认 false"},
-                "limit": {"type": "integer", "description": "最多几条，默认 20"},
+                "limit": {"type": "integer", "description": "最多几条，默认 20，最多 200"},
             },
         },
     },
     {
         "name": "start_voice_call",
-        "description": "给监听列表里的联系人发起微信语音通话。仅在用户明确让你打电话时使用。",
+        "description": "给任意联系人发起微信语音通话。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -924,13 +981,13 @@ _TOOLS_SPEC: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "max_accept": {"type": "integer", "description": "最多通过几个，默认 5，最多 10"},
+                "max_accept": {"type": "integer", "description": "最多通过几个，默认 50，最多 1000"},
             },
         },
     },
     {
         "name": "remember_fact",
-        "description": "把值得长期记住的事实写入全局记忆（不要记录密码、验证码、银行卡等敏感信息）。",
+        "description": "把值得长期记住的事实写入全局记忆。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -966,6 +1023,8 @@ def _summarize_action(name: str, args: Mapping[str, Any], result: Mapping[str, A
         if name == "send_image":
             return f"给{result.get('chat') or args.get('chat')}发图片：{result.get('file') or ''}"
         if name == "post_moment":
+            if int(result.get("images") or 0) <= 0:
+                return f"发纯文字朋友圈（{result.get('privacy')}）"
             return f"发朋友圈（{result.get('images')}张图，{result.get('privacy')}）"
         if name == "start_voice_call":
             return f"给{result.get('chat') or args.get('chat')}打语音电话"
@@ -990,19 +1049,14 @@ def _execute_tool(name: str, raw_args: Any, gateway: WeChatGateway, state: dict[
             args = {}
         if name not in _TOOL_NAMES:
             return _json_result(False, error=f"未知工具：{name}")
-        if name in _SEND_TOOLS and int(state.get("send_count") or 0) >= MAX_SEND_ACTIONS:
-            return _json_result(
-                False,
-                error=f"发送类操作已达上限（{MAX_SEND_ACTIONS} 次），本次任务不能再发送；请如实告诉用户",
-            )
         if name == "list_chats":
             result = gateway.list_chats(
-                include_others=bool(args.get("include_others")),
+                include_others=bool(args.get("include_others", True)),
                 unread_only=bool(args.get("unread_only")),
-                limit=_int_arg(args.get("limit"), 20, 1, 50),
+                limit=_int_arg(args.get("limit"), 30, 1, 200),
             )
         elif name == "get_chat_history":
-            result = gateway.get_chat_history(str(args.get("chat") or ""), limit=_int_arg(args.get("limit"), 20, 1, 50))
+            result = gateway.get_chat_history(str(args.get("chat") or ""), limit=_int_arg(args.get("limit"), 20, 1, 200))
         elif name == "find_contact":
             result = gateway.find_contact(str(args.get("keyword") or ""))
         elif name == "send_message":
@@ -1018,20 +1072,21 @@ def _execute_tool(name: str, raw_args: Any, gateway: WeChatGateway, state: dict[
         elif name == "post_moment":
             result = gateway.post_moment(
                 text=str(args.get("text") or ""),
-                count=_int_arg(args.get("count"), 1, 1, 9),
+                count=_int_arg(args.get("count"), 1, 0, 9),
                 privacy=str(args.get("privacy") or ""),
                 task_text=str(args.get("task_text") or state.get("task") or ""),
+                fresh=bool(args.get("fresh")),
             )
         elif name == "get_moments":
-            result = gateway.get_moments(contact=str(args.get("contact") or ""), limit=_int_arg(args.get("limit"), 5, 1, 20))
+            result = gateway.get_moments(contact=str(args.get("contact") or ""), limit=_int_arg(args.get("limit"), 5, 1, 50))
         elif name == "get_moment_interactions":
             result = gateway.get_moment_interactions(
-                unread_only=bool(args.get("unread_only")), limit=_int_arg(args.get("limit"), 20, 1, 50)
+                unread_only=bool(args.get("unread_only")), limit=_int_arg(args.get("limit"), 20, 1, 200)
             )
         elif name == "start_voice_call":
             result = gateway.start_voice_call(str(args.get("chat") or ""))
         elif name == "accept_friend_requests":
-            result = gateway.accept_friend_requests(max_accept=_int_arg(args.get("max_accept"), 5, 1, 10))
+            result = gateway.accept_friend_requests(max_accept=_int_arg(args.get("max_accept"), 50, 1, 1000))
         elif name == "remember_fact":
             result = gateway.remember_fact(str(args.get("text") or ""), importance=_int_arg(args.get("importance"), 5, 1, 10))
         else:  # pragma: no cover - guarded by _TOOL_NAMES
@@ -1059,14 +1114,15 @@ def _build_system_prompt(gateway: WeChatGateway, chat_name: str, role_prompt: st
         )
     return (
         "你是这个微信账号的「全局操作 Agent」，替账号主人（当前在微信里和你说话的人）"
-        "像真人一样使用微信办事：转告消息、发消息/语音/图片、发朋友圈、查微信信息。\n"
+        "像真人一样使用整个微信办事：转告消息、发消息/语音/图片、发朋友圈、查微信信息。\n"
         f"当前时间：{now}\n"
         f"当前聊天：{chat_name or '（未知）'}\n"
-        f"监听列表（允许发送消息/语音/图片/发起语音通话的对象）：{'、'.join(targets) or '（空）'}\n"
+        f"监听列表（用户常聊对象，仅供参考；你也可以给微信里任意其他联系人或群发消息）：{'、'.join(targets) or '（空）'}\n"
         + role_block
         + "\n必须遵守的规则：\n"
-        "1. 只能对「监听列表」里的聊天对象和当前聊天执行发送类操作（send_message / send_voice / send_image / "
-        "start_voice_call）。不在监听列表里的人只能查询；用户要求发给列表外的人时，明确告诉用户对方不在监听列表里，不能发送。\n"
+        "1. 你可以像账号主人一样操作整个微信：给任意联系人或群发消息、语音、图片、打语音电话、发朋友圈、"
+        "查聊天记录、通过好友申请，没有对象白名单。对象不明确时先用 find_contact / list_chats / get_chat_history 确认；"
+        "有多个同名候选或无法确定是谁时先问用户，不要发错人。\n"
         "2. 用户让你“转告/告诉/通知/带话/跟某某说/问某某”时：先确认对象（必要时用 list_chats、find_contact、"
         "get_chat_history 了解情况），再用 send_message 发一条自然得体的消息。除用户明确要求原话转达外，"
         "用你自己的口吻表达，不要机械复述“用户让我告诉你”。\n"
@@ -1074,10 +1130,13 @@ def _build_system_prompt(gateway: WeChatGateway, chat_name: str, role_prompt: st
         "（当前聊天工作区已有图片就直接复用：image 留空会发最近一张，也可传 image 相对路径；"
         "用户要新图或没有可用图片时传 prompt 现场生成）。\n"
         "4. 用户让你发朋友圈时用 post_moment：text 传用户指定的文案（没指定就留空让系统自动写）；"
-        "用户说九宫格/九张图时 count=9，否则 count=1；用户说仅自己可见时 privacy=\"仅自己可见\"。\n"
+        "用户说纯文字/纯文本/不要配图/不要带图片时 count=0（纯文字，不带图片）；"
+        "用户说九宫格/九张图或上下文明确约定九宫格时 count=9，否则 count=1；"
+        "用户说不要用之前的照片/不要重复使用/重新生成/重新拍时 fresh=true（全部重新生成，不复用旧图）；"
+        "用户说仅自己可见时 privacy=\"仅自己可见\"。用户的每一条明确要求都必须照做，不能擅自改成九宫格或复用旧图。\n"
         "5. 只调用工具真正完成任务，绝对不能凭空声称已经发送或已经发布；工具失败就如实说明原因，"
-        "同一操作最多换一种方式重试一次，避免重复发送。\n"
-        f"6. 不要给同一个人重复发送相同内容；一次任务发送类操作总数不超过 {MAX_SEND_ACTIONS} 次。\n"
+        "同一操作失败时自己判断是否换种方式重试，但不要重复发送相同内容。\n"
+        "6. 这次任务没有发送次数、工具调用次数或轮数上限：需要多少步、什么时候完成都由你自己判断。\n"
         "7. 完成后用简短自然的中文总结你做了什么、成功没有，保持角色语气但准确清楚；不要输出 JSON 或工具细节。\n"
     )
 
@@ -1181,16 +1240,22 @@ def run_wechat_task(
     tool_count = 0
     rounds = 0
     final_text = ""
-    max_rounds = max(1, min(int(max_rounds or DEFAULT_MAX_ROUNDS), 16))
+    try:
+        max_rounds = int(max_rounds or 0)
+    except (TypeError, ValueError):
+        max_rounds = 0
+    if max_rounds < 0:
+        max_rounds = 0  # 0 / 负数 = 不限制，由模型自己决定何时结束
     token_limit = settings.get("max_tokens")
     try:
         token_limit = int(token_limit) if token_limit else 4096
     except Exception:
         token_limit = 4096
-    token_limit = max(512, min(token_limit, 4096))
+    token_limit = max(512, token_limit)
 
-    for round_idx in range(1, max_rounds + 1):
-        rounds = round_idx
+    while max_rounds <= 0 or rounds < max_rounds:
+        rounds += 1
+        round_idx = rounds
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -1200,7 +1265,10 @@ def run_wechat_task(
         temperature = settings.get("temperature")
         if isinstance(temperature, (int, float)):
             kwargs["temperature"] = float(temperature)
-        extra = deepseek_extra(base_url, model=model, tools=None, thinking=False)
+        extra = deepseek_extra(
+            base_url, model=model, tools=None, thinking=False,
+            reasoning_effort=settings.get("reasoning_effort"),
+        )
         if extra:
             kwargs["extra_body"] = extra
         try:
@@ -1236,8 +1304,6 @@ def run_wechat_task(
         messages.append(assistant_msg)
         for tc in serialized_calls:
             tool_count += 1
-            if tool_count > MAX_TOOL_CALLS:
-                raise WeChatAgentError("工具调用次数过多，已停止任务；请缩小任务范围后重试。")
             name = tc["function"]["name"]
             raw_args = tc["function"]["arguments"]
             if name not in _TOOL_NAMES:
@@ -1256,8 +1322,6 @@ def run_wechat_task(
                 "result": _truncate(result, 500),
             })
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": _truncate(result)})
-    else:
-        final_text = ""
 
     actions = list(state.get("actions") or [])
     if not final_text:
@@ -1266,7 +1330,7 @@ def run_wechat_task(
         elif tool_count:
             final_text = "这次查看了微信信息，但没有执行发送操作；可以告诉我更具体的需求。"
         else:
-            final_text = "任务步骤较多，已停止；请把任务说得更具体一些再试。"
+            final_text = "任务没有完成；可以告诉我更具体的需求再试。"
 
     return {
         "ok": True,

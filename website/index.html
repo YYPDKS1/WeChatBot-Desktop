@@ -117,7 +117,7 @@
         <div class="hero-copy reveal">
           <p class="eyebrow"><span class="dot"></span> 原生 Windows 桌面版 · 4.10.1 已发布</p>
           <h1>让微信里，<br>有一个<span class="hl">真正在生活</span>的 AI。</h1>
-          <p class="lead">WeChatBot Desktop 把 DeepSeek 大模型接入电脑微信：自动回复私聊与群聊，记住人和事，会发朋友圈、会拍照、有自己的生活节奏。现在它还有跨聊天的全局大脑，能直接听懂“发九宫格朋友圈”并去做；还能发语音消息、自动接语音电话，并支持自定义音色与 Breeze TTS 2 一键部署；4.10.0 起新增全局 Agent，能替你转告别人、发朋友圈、发语音和图片；设置页分成小白 / 普通 / 专家三种模式，模型也能换成 OpenAI、Kimi、智谱、通义、Ollama 等 21 家 OpenAI 兼容服务商，自动获取模型列表并测试连接。</p>
+          <p class="lead">WeChatBot Desktop 把 DeepSeek 大模型接入电脑微信：自动回复私聊与群聊，记住人和事，会发朋友圈、会拍照、有自己的生活节奏。现在它还有跨聊天的全局大脑，能直接听懂“发九宫格朋友圈”并去做；还能发语音消息、自动接语音电话，并支持自定义音色与 Breeze TTS 2 一键部署；4.10.0 起新增全局 Agent，能替你和任意联系人 / 群聊天、发朋友圈（纯文字 / 配图 / 重新生成由模型自己判断）、发语音和图片，不设对象白名单与发送次数上限；设置页分成小白 / 普通 / 专家三种模式，模型也能换成 OpenAI、Kimi、智谱、通义、Ollama 等 21 家 OpenAI 兼容服务商，自动获取模型列表并测试连接，还可选择推理等级。</p>
           <div class="cta-row">
             <a class="btn btn-primary btn-lg" href="#download">
               <svg class="icon"><use href="#i-download"></use></svg>
@@ -196,7 +196,7 @@
           <article class="feature-card reveal">
             <div class="feature-icon"><svg class="icon"><use href="#i-user-plus"></use></svg></div>
             <h3>全局 Agent · 真的替你办事</h3>
-            <p>转告监听列表里的联系人（文字 / 图片 / 语音）、发朋友圈、看聊天记录、打语音电话、通过好友申请；DeepSeek function calling 真正在微信里执行，发送只限监听列表与当前聊天。</p>
+            <p>给任意联系人或群发文字 / 语音 / 图片、发朋友圈（纯文字 / 单图 / 九宫格，可重新生成照片）、看聊天记录、打语音电话、通过好友申请；DeepSeek function calling 真正在微信里执行，不设对象白名单与发送次数 / 轮数上限，由模型自己判断。</p>
             <span class="tag tag-new">4.10.0</span>
           </article>
           <article class="feature-card reveal">
@@ -314,13 +314,13 @@
             </div>
             <div class="sha-box">
               <span class="sha-label">SHA-256</span>
-              <code id="shaValue">cd1fe705058f2603cc5447e0aa652b399fbd07da6802c9785586ee6c379eb85f</code>
+              <code id="shaValue">b25cfd2a5f0d8330f54953483c8c664aad2c9b5487c4696bd749428362f2f6f3</code>
               <button class="copy-btn" type="button" id="copySha" aria-label="复制 SHA-256">
                 <svg class="icon"><use href="#i-copy"></use></svg><span>复制</span>
               </button>
             </div>
             <ul class="download-facts">
-              <li><svg class="icon"><use href="#i-check"></use></svg> 4.10.1 · 109,027,377 字节（约 104.0 MB）</li>
+              <li><svg class="icon"><use href="#i-check"></use></svg> 4.10.1 · 109,030,543 字节（约 104.0 MB）</li>
               <li><svg class="icon"><use href="#i-check"></use></svg> 干净构建：不含真实聊天、记忆、密钥或本机配置</li>
               <li><svg class="icon"><use href="#i-check"></use></svg> 覆盖安装保留本地配置、提示词、记忆与聊天记录</li>
             </ul>
@@ -405,7 +405,7 @@
           </details>
           <details>
             <summary>它能像真人一样帮我办事吗？<svg class="icon"><use href="#i-chevron"></use></svg></summary>
-            <p>4.10.0 起可以。说“转告 333 今晚晚点回 / 给 333 发条语音说生日快乐 / 看看谁找我 / 给 333 打个语音电话”，全局 Agent 会用 DeepSeek function calling 真正在微信里执行（12 个工具）；模型也能用 <code>[全局: 任务]</code> 把任务交给它。发送只允许监听列表里的联系人和当前聊天，避免打扰陌生人。详见 docs/GLOBAL_AGENT.md。</p>
+            <p>4.10.0 起可以。说“转告 333 今晚晚点回 / 给 333 发条语音说生日快乐 / 看看谁找我 / 给 333 打个语音电话 / 发一条纯文本朋友圈不要带图片”，全局 Agent 会用 DeepSeek function calling 真正在微信里执行（12 个工具）；模型也能用 <code>[全局: 任务]</code> 把任务交给它。任意联系人或群都能操作，不设发送次数 / 工具调用 / 轮数上限；朋友圈纯文字、单图、九宫格与是否复用旧图都由模型按你的要求决定。详见 docs/GLOBAL_AGENT.md。</p>
           </details>
           <details>
             <summary>语音消息 / 语音电话需要准备什么？<svg class="icon"><use href="#i-chevron"></use></svg></summary>

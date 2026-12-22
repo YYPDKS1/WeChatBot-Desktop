@@ -47,7 +47,7 @@ from tests.mock_deepseek import (  # noqa: E402
 # --------------------------------------------------------------------------- fixtures
 LEGACY_401_CONFIG = """# -*- coding: utf-8 -*-
 # WeChatBot 4.0.1 config (third-party endpoints)
-LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群'], ['AI聊天', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['619寝室群', '群'], ['AI聊天', '群']]
 
 DEEPSEEK_API_KEY = 'sk-old-third-party-chat'
 DEEPSEEK_BASE_URL = 'https://vg.v1api.cc/v1'
@@ -84,13 +84,13 @@ PRE_SEND_DELAY_MAX = 0.9
 MAX_SEGMENT_DELAY = 2.0
 GROUP_KEYWORD_LIST = ['自定义关键词']
 AUTO_MESSAGE = '自定义主动消息'
-CHAT_TYPE_OVERRIDES = {'测试寝室群': 'group', 'AI聊天': 'group'}
+CHAT_TYPE_OVERRIDES = {'619寝室群': 'group', 'AI聊天': 'group'}
 CUSTOM_KEEP_ME = 'preserved-user-value'
 CONFIG_SCHEMA_VERSION = 2
 """
 
 LEGACY_OFFICIAL_KEYS_CONFIG = """# -*- coding: utf-8 -*-
-LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['619寝室群', '群']]
 DEEPSEEK_API_KEY = 'sk-legit-deepseek-chat'
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 MODEL = 'deepseek-v4-pro'
@@ -187,6 +187,59 @@ class DeepSeekHelperTests(unittest.TestCase):
             deepseek.deepseek_extra("https://api.deepseek.com", model=FLASH_MODEL, extra={"foo": 1}),
             {"thinking": {"type": "disabled"}, "foo": 1},
         )
+
+    def test_reasoning_effort_payloads(self) -> None:
+        # 规范化：中文选项与英文别名
+        for raw, expected in (
+            ("自动", ""), ("", ""), ("auto", ""), ("关闭", "off"), ("off", "off"), ("none", "off"),
+            ("低", "low"), ("low", "low"), ("minimal", "low"),
+            ("中", "medium"), ("高", "high"), ("high", "high"), ("unknown", ""),
+        ):
+            self.assertEqual(deepseek.normalize_reasoning_effort(raw), expected, raw)
+        # DeepSeek 官方/DeepSeek 模型：低/中/高映射为 thinking enabled，关闭映射为 disabled，自动沿用调用方 thinking
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.deepseek.com", model=FLASH_MODEL, reasoning_effort="高"),
+            {"thinking": {"type": "enabled"}},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.deepseek.com", model=FLASH_MODEL, thinking=True, reasoning_effort="关闭"),
+            {"thinking": {"type": "disabled"}},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.deepseek.com", model=FLASH_MODEL, thinking=True, reasoning_effort="自动"),
+            {"thinking": {"type": "enabled"}},
+        )
+        # 其他 OpenAI 兼容服务商：发送 reasoning_effort（关闭为 none），自动不发送
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.openai.com/v1", model="gpt-5", reasoning_effort="低"),
+            {"reasoning_effort": "low"},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.openai.com/v1", model="gpt-5", reasoning_effort="中"),
+            {"reasoning_effort": "medium"},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.openai.com/v1", model="gpt-5", reasoning_effort="高"),
+            {"reasoning_effort": "high"},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.openai.com/v1", model="gpt-5", reasoning_effort="关闭"),
+            {"reasoning_effort": "none"},
+        )
+        self.assertEqual(
+            deepseek.deepseek_extra("https://api.openai.com/v1", model="gpt-5", reasoning_effort="自动"),
+            {},
+        )
+
+    def test_reasoning_effort_schema_field(self) -> None:
+        fields = {f.key: f for f in config_schema.FIELDS}
+        field = fields.get("REASONING_EFFORT")
+        self.assertIsNotNone(field)
+        self.assertEqual(field.kind, "select")
+        self.assertEqual(tuple(field.options or ()), deepseek.REASONING_EFFORT_OPTIONS)
+        self.assertEqual(field.default, "自动")
+        self.assertEqual(config_schema.DEFAULTS["REASONING_EFFORT"], "自动")
+        self.assertIn("REASONING_EFFORT", config_schema.field_keys())
 
     def test_server_tools_and_resolvers(self) -> None:
         self.assertEqual(deepseek.server_tools(), [])
@@ -294,7 +347,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         # User data/preferences preserved, including extra listeners.
         self.assertEqual(
             cfg["LISTEN_LIST"],
-            [["2", "角色1"], ["333", "角色1"], ["测试寝室群", "群"], ["AI聊天", "群"]],
+            [["2", "角色1"], ["333", "角色1"], ["619寝室群", "群"], ["AI聊天", "群"]],
         )
         self.assertEqual(cfg["MAX_GROUPS"], 33)
         self.assertEqual(cfg["MAX_TOKEN"], 8192)
@@ -307,7 +360,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         self.assertEqual(cfg["GROUP_KEYWORD_LIST"], ["自定义关键词"])
         self.assertEqual(cfg["AUTO_MESSAGE"], "自定义主动消息")
         self.assertEqual(cfg["CUSTOM_KEEP_ME"], "preserved-user-value")
-        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"测试寝室群": "group", "AI聊天": "group"})
+        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"619寝室群": "group", "AI聊天": "group"})
         self.assertTrue(cfg["ENABLE_ONLINE_API"])
         self.assertTrue(cfg["ENABLE_ASSISTANT_MODEL"])
 
@@ -579,6 +632,24 @@ class AppAIChatTests(_EnvMixin, unittest.TestCase):
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "你好"})
         self.assertEqual(req["detected"]["server_tools"], [])
         self.assertFalse(req["detected"]["has_image"])
+
+    def test_chat_once_sends_reasoning_effort_from_chat_settings(self) -> None:
+        config_store.save_config({"REASONING_EFFORT": "高"})
+        cfg = config_store.load_config()
+        self.assertEqual(cfg["REASONING_EFFORT"], "高")
+        settings = config_store.get_model_settings("chat")
+        self.assertEqual(settings["reasoning_effort"], "高")
+        # 只有对话模型使用推理等级；其他模型卡片保持服务商默认
+        self.assertEqual(config_store.get_model_settings("vision")["reasoning_effort"], "")
+        self.server.queue_reply("好的")
+        ai.chat_once([{"role": "user", "content": "你好"}], settings, temperature=0.2, max_tokens=32)
+        payload = self.server.last_request["json"]
+        self.assertEqual(payload["thinking"], {"type": "enabled"})
+        # 改回自动：恢复默认 thinking disabled
+        config_store.save_config({"REASONING_EFFORT": "自动"})
+        self.server.queue_reply("好的")
+        ai.chat_once([{"role": "user", "content": "你好"}], config_store.get_model_settings("chat"))
+        self.assertEqual(self.server.last_request["json"]["thinking"], {"type": "disabled"})
 
     def test_chat_once_strips_thinking_blocks(self) -> None:
         self.server.queue_reply("先想一想\n</think>\n\n最终答案")

@@ -112,3 +112,4 @@ models = model_providers.fetch_models("https://api.openai.com/v1", "sk-...")
 ## 6. 历史
 
 - 4.10.0：新增多服务商预设、自定义 API、自动获取模型列表与按服务商名提示的连接测试；本地部署免 API Key。
+- 4.10.1：对话模型卡片新增「推理等级」（`REASONING_EFFORT`：自动 / 关闭 / 低 / 中 / 高，默认自动，普通 / 专家模式可见）。DeepSeek 官方 / DeepSeek 模型映射为 `thinking` 开启或关闭；其他 OpenAI 兼容服务商发送 `reasoning_effort`（`low` / `medium` / `high`，关闭为 `none`，自动不发送）；主对话、全局 Agent、工作区 Agent 与测试连接均已透传。

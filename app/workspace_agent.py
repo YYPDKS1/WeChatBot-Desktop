@@ -527,7 +527,10 @@ def run_workspace_task(
         temperature = settings.get("temperature")
         if isinstance(temperature, (int, float)):
             kwargs["temperature"] = float(temperature)
-        extra = deepseek_extra(base_url, model=model, tools=None, thinking=False)
+        extra = deepseek_extra(
+            base_url, model=model, tools=None, thinking=False,
+            reasoning_effort=settings.get("reasoning_effort"),
+        )
         if extra:
             kwargs["extra_body"] = extra
         try:

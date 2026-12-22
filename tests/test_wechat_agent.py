@@ -3,8 +3,8 @@
 
 Covers:
   * command / marker / natural-language intent helpers,
-  * WeChatGateway against a fake wx client (listening-list confinement,
-    text / voice / image / Moments / voice call / friend requests / memory),
+  * WeChatGateway against a fake wx client (any contact / group can be
+    messaged, text / voice / image / Moments / voice call / friend requests / memory),
   * the DeepSeek function-calling loop against a local mock server,
   * light static checks that bot.py wires the agent.
 """
@@ -293,26 +293,25 @@ class GatewayTests(AgentTestCase):
         params.update(extra)
         return wechat_agent.WeChatGateway(self.wx, **params)
 
-    def test_list_chats_only_listen_list_by_default(self) -> None:
+    def test_list_chats_includes_all_sessions_by_default(self) -> None:
         gw = self._gateway()
         res = gw.list_chats()
         self.assertTrue(res["ok"])
         names = [c["chat"] for c in res["chats"]]
-        self.assertEqual(names, ["2", "333"])
+        self.assertEqual(set(names), {"2", "333", "陌生人"})
         by_name = {c["chat"]: c for c in res["chats"]}
         self.assertTrue(by_name["2"]["is_current_chat"])
         self.assertEqual(by_name["333"]["unread"], 2)
         self.assertEqual(by_name["333"]["last_summary"], "明天见")
-        # include_others brings in the non-list chat but marks it
-        res2 = gw.list_chats(include_others=True)
-        other = [c for c in res2["chats"] if c["chat"] == "陌生人"]
-        self.assertEqual(len(other), 1)
-        self.assertFalse(other[0]["in_listen_list"])
+        self.assertFalse(by_name["陌生人"]["in_listen_list"])
+        # include_others=False restricts to the listening list
+        res2 = gw.list_chats(include_others=False)
+        self.assertEqual([c["chat"] for c in res2["chats"]], ["2", "333"])
         # unread filter
-        res3 = gw.list_chats(include_others=True, unread_only=True)
+        res3 = gw.list_chats(unread_only=True)
         self.assertEqual(sorted(c["chat"] for c in res3["chats"]), ["333", "陌生人"])
 
-    def test_target_resolution_and_confinement(self) -> None:
+    def test_target_resolution_any_contact_or_group(self) -> None:
         gw = self._gateway()
         ok = gw.send_message("333", "今晚七点老地方见")
         self.assertTrue(ok["ok"])
@@ -325,11 +324,18 @@ class GatewayTests(AgentTestCase):
         ok3 = gw.send_message("33", "模糊匹配")
         self.assertTrue(ok3["ok"])
         self.assertEqual(self.wx.sent[-1][1], "333")
-        # forbidden target
-        bad = gw.send_message("陌生人", "不该发出去")
+        # 监听列表之外的联系人也可以发（没有对象白名单）
+        other = gw.send_message("陌生人", "你好呀")
+        self.assertTrue(other["ok"])
+        self.assertEqual(self.wx.sent[-1], ("你好呀", "陌生人"))
+        # 任意群聊也可以发
+        group = gw.send_message("测试群", "群里好")
+        self.assertTrue(group["ok"])
+        self.assertEqual(self.wx.sent[-1], ("群里好", "测试群"))
+        # 完全找不到的对象才报错，方便模型纠正
+        bad = gw.send_message("查无此人", "发不出去")
         self.assertFalse(bad["ok"])
-        self.assertIn("不在监听列表", bad["error"])
-        self.assertEqual(len(self.wx.sent), 3)
+        self.assertIn("找不到", bad["error"])
         # empty text
         self.assertFalse(gw.send_message("333", "  ")["ok"])
         # failed wx response is reported
@@ -376,10 +382,11 @@ class GatewayTests(AgentTestCase):
             voice_calls.append((chat, text))
             return {"ok": True, "duration": 2.3, "error": "", "wav": "x.wav"}
 
-        def fake_moment(text, privacy, count, task_text):
-            moment_calls.append({"text": text, "privacy": privacy, "count": count, "task": task_text})
-            return {"ok": True, "text": text or "自动文案", "images": 9 if count >= 9 else 1, "privacy": privacy or "公开",
-                    "selfie": 3, "landscape": 6}
+        def fake_moment(text, privacy, count, task_text, fresh=False):
+            moment_calls.append({"text": text, "privacy": privacy, "count": count, "task": task_text, "fresh": fresh})
+            n = 0 if count <= 0 else (9 if count >= 9 else 1)
+            return {"ok": True, "text": text or "自动文案", "images": n, "privacy": privacy or "公开",
+                    "selfie": 3 if n == 9 else 0, "landscape": 6 if n == 9 else 0, "text_only": n == 0}
 
         def fake_remember(text, importance):
             remembered.append((text, importance))
@@ -400,7 +407,10 @@ class GatewayTests(AgentTestCase):
         self.assertTrue(v["ok"])
         self.assertEqual(voice_calls, [("333", "生日快乐呀")])
         self.assertEqual(v["duration"], 2.3)
-        self.assertFalse(gw.send_voice("陌生人", "x")["ok"])
+        # 任意联系人都能发语音，不再限于监听列表
+        v2 = gw.send_voice("陌生人", "你好呀")
+        self.assertTrue(v2["ok"])
+        self.assertEqual(voice_calls[-1], ("陌生人", "你好呀"))
         # voice failure passthrough
         gw._send_voice_fn = lambda chat, text: {"ok": False, "error": "Breeze 未启动"}
         vf = gw.send_voice("333", "喂")
@@ -416,8 +426,10 @@ class GatewayTests(AgentTestCase):
         im2 = gw.send_image("333", image="images/old.png")
         self.assertTrue(im2["ok"])
         self.assertEqual(Path(self.wx.files[-1][0]).name, "old.png")
-        # image: forbidden target
-        self.assertFalse(gw.send_image("陌生人")["ok"])
+        # image: 任意联系人也能发图
+        im_other = gw.send_image("陌生人")
+        self.assertTrue(im_other["ok"])
+        self.assertEqual(self.wx.files[-1][1], "陌生人")
         # image: generate with prompt
         im3 = gw.send_image("333", prompt="一只橘猫")
         self.assertTrue(im3["ok"])
@@ -429,20 +441,32 @@ class GatewayTests(AgentTestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("图片", bad["error"])
 
-        # moments
+        # moments: 九宫格 / 纯文字 / 重新生成
         m = gw.post_moment(text="", count=9, privacy="公开", task_text="发九宫格朋友圈")
         self.assertTrue(m["ok"])
         self.assertEqual(m["images"], 9)
         self.assertEqual(moment_calls[-1]["count"], 9)
         self.assertEqual(moment_calls[-1]["task"], "发九宫格朋友圈")
+        self.assertFalse(moment_calls[-1]["fresh"])
+        mt = gw.post_moment(text="今天天气真好", count=0, privacy="仅自己可见", task_text="发纯文字朋友圈")
+        self.assertTrue(mt["ok"])
+        self.assertEqual(mt["images"], 0)
+        self.assertTrue(mt["text_only"])
+        self.assertEqual(moment_calls[-1]["count"], 0)
+        self.assertEqual(moment_calls[-1]["privacy"], "仅自己可见")
+        mf = gw.post_moment(count=9, fresh=True, task_text="重新生成九宫格")
+        self.assertTrue(mf["ok"])
+        self.assertTrue(moment_calls[-1]["fresh"])
         gw._publish_moment_fn = lambda *a: {"ok": False, "error": "九宫格的照片没准备好"}
         self.assertFalse(gw.post_moment(count=9)["ok"])
 
-        # voice call
+        # voice call: 任意联系人都可以打
         call = gw.start_voice_call("333")
         self.assertTrue(call["ok"])
         self.assertIn("call:333", self.wx.calls)
-        self.assertFalse(gw.start_voice_call("陌生人")["ok"])
+        call_other = gw.start_voice_call("陌生人")
+        self.assertTrue(call_other["ok"])
+        self.assertIn("call:陌生人", self.wx.calls)
 
         # friend requests
         fr = gw.accept_friend_requests(max_accept=3)
@@ -514,22 +538,37 @@ class AgentLoopTests(AgentTestCase):
         tool_msgs = [m for m in server.requests[1]["messages"] if m["role"] == "tool"]
         self.assertIn('"listen_list"', tool_msgs[0]["content"])
 
-    def test_forbidden_target_is_reported_to_model(self) -> None:
+    def test_any_contact_can_be_messaged_by_model(self) -> None:
         wx = _FakeWx()
         server = _MockFunctionServer(
             [
                 {"tool_calls": [_tool_call("c1", "send_message", {"chat": "陌生人", "text": "你好"})]},
-                {"content": "对方不在监听列表里，发不了哦。"},
+                {"content": "已经发给陌生人啦。"},
             ]
         )
         self.addCleanup(server.close)
         self._settings_to(server)
         result = wechat_agent.run_wechat_task("给陌生人发你好", self._gateway(wx))
+        self.assertEqual(wx.sent, [("你好", "陌生人")])
+        self.assertEqual(len(result["actions"]), 1)
+        self.assertIn("给陌生人发消息", result["actions"][0])
+        self.assertIn("陌生人", result["reply"])
+
+    def test_unknown_target_error_is_reported_to_model(self) -> None:
+        wx = _FakeWx()
+        server = _MockFunctionServer(
+            [
+                {"tool_calls": [_tool_call("c1", "send_message", {"chat": "查无此人", "text": "你好"})]},
+                {"content": "找不到这个联系人，发不了。"},
+            ]
+        )
+        self.addCleanup(server.close)
+        self._settings_to(server)
+        result = wechat_agent.run_wechat_task("给查无此人发你好", self._gateway(wx))
         self.assertEqual(wx.sent, [])
         self.assertEqual(result["actions"], [])
-        self.assertIn("不在监听列表", result["reply"])
         tool_msgs = [m for m in server.requests[1]["messages"] if m["role"] == "tool"]
-        self.assertIn("不在监听列表", tool_msgs[0]["content"])
+        self.assertIn("找不到", tool_msgs[0]["content"])
 
     def test_voice_and_moment_tools(self) -> None:
         wx = _FakeWx()
@@ -540,9 +579,11 @@ class AgentLoopTests(AgentTestCase):
             voice_calls.append((chat, text))
             return {"ok": True, "duration": 1.8}
 
-        def fake_moment(text, privacy, count, task_text):
-            moment_calls.append((text, privacy, count, task_text))
-            return {"ok": True, "text": text or "最近的光都很好", "images": 9 if count >= 9 else 1, "privacy": "公开"}
+        def fake_moment(text, privacy, count, task_text, fresh=False):
+            moment_calls.append((text, privacy, count, task_text, fresh))
+            n = 0 if count <= 0 else (9 if count >= 9 else 1)
+            return {"ok": True, "text": text or "最近的光都很好", "images": n, "privacy": privacy or "公开",
+                    "text_only": n == 0}
 
         server = _MockFunctionServer(
             [
@@ -552,7 +593,13 @@ class AgentLoopTests(AgentTestCase):
                         _tool_call("c2", "post_moment", {"count": 9, "privacy": "公开"}),
                     ]
                 },
-                {"content": "语音发啦，九宫格朋友圈也发了。"},
+                {
+                    "tool_calls": [
+                        _tool_call("c3", "post_moment", {"text": "今天只发文字", "count": 0, "privacy": "仅自己可见"}),
+                        _tool_call("c4", "post_moment", {"count": 9, "fresh": True}),
+                    ]
+                },
+                {"content": "语音发啦，九宫格和纯文字朋友圈也发了。"},
             ]
         )
         self.addCleanup(server.close)
@@ -560,30 +607,50 @@ class AgentLoopTests(AgentTestCase):
         gw = self._gateway(wx, send_voice=fake_voice, publish_moment=fake_moment)
         result = wechat_agent.run_wechat_task("发一条九宫格朋友圈，再给333发条语音说生日快乐", gw)
         self.assertEqual(voice_calls, [("333", "生日快乐呀")])
-        self.assertEqual(moment_calls, [("", "公开", 9, "发一条九宫格朋友圈，再给333发条语音说生日快乐")])
-        self.assertEqual(len(result["actions"]), 2)
+        self.assertEqual(moment_calls[0], ("", "公开", 9, "发一条九宫格朋友圈，再给333发条语音说生日快乐", False))
+        self.assertEqual(moment_calls[1], ("今天只发文字", "仅自己可见", 0,
+                                           "发一条九宫格朋友圈，再给333发条语音说生日快乐", False))
+        self.assertEqual(moment_calls[2], ("", "", 9,
+                                           "发一条九宫格朋友圈，再给333发条语音说生日快乐", True))
+        self.assertEqual(len(result["actions"]), 4)
+        self.assertTrue(any("发纯文字朋友圈" in a for a in result["actions"]))
         self.assertTrue(any("发朋友圈" in a for a in result["actions"]))
 
-    def test_send_limit_and_fallback_reply(self) -> None:
+    def test_no_send_tool_or_round_limit(self) -> None:
         wx = _FakeWx()
-        calls = [_tool_call(f"c{i}", "send_message", {"chat": "333", "text": f"消息{i}"}) for i in range(12)]
-        server = _MockFunctionServer(
-            [
-                {"tool_calls": calls},
-                {"tool_calls": [_tool_call("c13", "send_message", {"chat": "333", "text": "超出的消息"})]},
-                {"content": ""},
-            ]
-        )
+        script = []
+        for i in range(21):  # 21 轮 × 2 次发送 = 42 次发送 / 42 次工具调用，超出旧上限
+            script.append({"tool_calls": [
+                _tool_call(f"c{i}a", "send_message", {"chat": "333", "text": f"消息{i}a"}),
+                _tool_call(f"c{i}b", "send_message", {"chat": "333", "text": f"消息{i}b"}),
+            ]})
+        script.append({"content": "全部发完啦。"})
+        server = _MockFunctionServer(script)
         self.addCleanup(server.close)
         self._settings_to(server)
         result = wechat_agent.run_wechat_task("发很多消息", self._gateway(wx))
-        self.assertEqual(len(wx.sent), 12)
-        self.assertEqual(len(result["actions"]), 12)
-        # last tool result warns about the limit
-        tool_msgs = [m for m in server.requests[2]["messages"] if m["role"] == "tool"]
-        self.assertIn("上限", tool_msgs[-1]["content"])
-        self.assertIn("12", result["reply"])
-        self.assertIn("已经处理好了", result["reply"])
+        self.assertEqual(len(wx.sent), 42)
+        self.assertEqual(result["rounds"], 22)
+        self.assertEqual(result["tool_calls"], 42)
+        self.assertEqual(len(result["actions"]), 42)
+        self.assertIn("全部发完啦", result["reply"])
+        self.assertNotIn("已达上限", json.dumps(server.requests[-1], ensure_ascii=False))
+        self.assertNotIn("不能再发送", json.dumps(server.requests[-1], ensure_ascii=False))
+
+    def test_system_prompt_has_no_whitelist_or_caps(self) -> None:
+        wx = _FakeWx()
+        server = _MockFunctionServer([{"content": "好"}])
+        self.addCleanup(server.close)
+        self._settings_to(server)
+        wechat_agent.run_wechat_task("你好", self._gateway(wx))
+        sys_prompt = server.requests[0]["messages"][0]["content"]
+        self.assertIn("任意其他联系人或群", sys_prompt)
+        self.assertIn("没有对象白名单", sys_prompt)
+        self.assertIn("没有发送次数、工具调用次数或轮数上限", sys_prompt)
+        self.assertIn("count=0", sys_prompt)
+        self.assertIn("fresh=true", sys_prompt)
+        self.assertNotIn("只能对「监听列表」", sys_prompt)
+        self.assertNotIn("总数不超过", sys_prompt)
 
     def test_read_only_fallback_reply(self) -> None:
         wx = _FakeWx()
@@ -639,6 +706,12 @@ class BotWiringTests(unittest.TestCase):
         body = src[src.index("def process_user_messages("):]
         self.assertLess(body.index("_handle_wechat_agent_message("), body.index("_handle_global_brain_action("))
         self.assertLess(body.index("_handle_wechat_agent_message("), body.index("_handle_workspace_message("))
+        # Moments requests are handed to the global Agent (LLM decides text/images/fresh), not the old hardcoded flow
+        moments_route = src[src.index('if action == "moments":'):src.index('if action == "photos":')]
+        self.assertIn("_run_wechat_agent_task(", moments_route)
+        self.assertNotIn("_handle_moments_chat_action(", moments_route)
+        self.assertIn("reuse_existing=not fresh", src)
+        self.assertIn("text_only", src[src.index("def _wechat_agent_post_moment("):src.index("def _wechat_agent_gateway(")])
         # The marker branch must be handled before the image marker branch
         self.assertIn("if _global_task:", body)
 
