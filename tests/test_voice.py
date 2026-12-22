@@ -712,14 +712,61 @@ class VoiceCallTests(VoiceTestCase):
         with mock.patch.object(voice, "find_cable_devices", return_value=cable), \
              mock.patch.object(voice, "use_default_capture", fake_use_capture), \
              mock.patch.object(voice, "click_call_button", side_effect=lambda hwnd, labels=None: events.append(("click", hwnd, labels)) or True), \
+             mock.patch.object(voice, "find_call_window", return_value=888) as fcw, \
              mock.patch.object(voice.time, "sleep", lambda s: None):
             svc._handle_call({"hwnd": 777, "title": "严培珂"}, settings)
         self.assertEqual(events[0], ("enter_capture", "CAB-ID"))
         self.assertEqual(events[1], ("click", 777, voice._ACCEPT_LABELS))
         self.assertEqual(events[2], ("greet", "严培珂"))
-        self.assertEqual(events[3], ("loop", 777, "严培珂"))
+        # 接听后托盘窗关闭 → 后续对话/挂断用新弹出的「微信音视频通话」窗口
+        self.assertEqual(events[3], ("loop", 888, "严培珂"))
         self.assertEqual(events[4], ("exit_capture", "CAB-ID"))
+        fcw.assert_called_once()
         self.assertFalse(svc._in_call)
+
+    def test_handle_call_keeps_tray_hwnd_when_call_window_missing(self) -> None:
+        events = []
+        svc = voice.VoiceCallService(lambda t, c: "")
+        svc._greet = lambda caller, settings, cable: events.append("greet")
+        svc._conversation_loop = lambda hwnd, caller, settings, cable: events.append(("loop", hwnd))
+        now = [1000.0]
+
+        def fake_time():
+            now[0] += 1.0  # 每次调用时间前进 1s → 6s 等待窗口循环最多几次就结束
+            return now[0]
+
+        cable = {"capture_id": "CAB-ID", "render_sd_index": 35}
+
+        @contextlib.contextmanager
+        def fake_use_capture(device_id, settle=0.35):
+            yield
+
+        with mock.patch.object(voice, "find_cable_devices", return_value=cable), \
+             mock.patch.object(voice, "use_default_capture", fake_use_capture), \
+             mock.patch.object(voice, "click_call_button", return_value=True), \
+             mock.patch.object(voice, "find_call_window", return_value=None), \
+             mock.patch.object(voice.time, "time", side_effect=fake_time), \
+             mock.patch.object(voice.time, "sleep", lambda s: None):
+            svc._handle_call({"hwnd": 777, "title": "x"}, dict(voice.VOICE_DEFAULTS))
+        self.assertEqual(events, ["greet", ("loop", 777)])
+
+    def test_find_call_window_matches_title_keywords(self) -> None:
+        fakes = [(10, "微信", "Qt51514QWindowIcon"), (20, "微信音视频通话 ", "Qt51514QWindowIcon"), (30, "Weixin", "Qt51514QWindowIcon")]
+        with mock.patch.object(voice, "_weixin_pids", return_value={1}), \
+             mock.patch.object(voice, "find_wechat_main_window", return_value=10), \
+             mock.patch.object(voice, "_enum_visible_top_windows", return_value=fakes) as enum:
+            self.assertEqual(voice.find_call_window(), 20)
+        # 主窗与 exclude 被排除
+        self.assertEqual(enum.call_args.args[1], {10})
+
+    def test_find_call_window_none_when_only_other_windows(self) -> None:
+        fakes = [(10, "微信", "Qt51514QWindowIcon"), (30, "Weixin", "Qt51514QWindowIcon")]
+        with mock.patch.object(voice, "_weixin_pids", return_value={1}), \
+             mock.patch.object(voice, "find_wechat_main_window", return_value=10), \
+             mock.patch.object(voice, "_enum_visible_top_windows", return_value=fakes):
+            self.assertIsNone(voice.find_call_window())
+        with mock.patch.object(voice, "_weixin_pids", return_value=set()):
+            self.assertIsNone(voice.find_call_window())
 
     def test_handle_call_no_cable_does_nothing(self) -> None:
         svc = voice.VoiceCallService(lambda t, c: "")
@@ -790,6 +837,145 @@ class BotVoiceIntegrationTests(unittest.TestCase):
         req = (ROOT / "requirements-desktop.txt").read_text(encoding="utf-8").lower()
         for pkg in ("sounddevice", "soundcard", "sherpa-onnx", "numpy"):
             self.assertIn(pkg, req, pkg)
+
+
+class VoiceLibraryTests(VoiceTestCase):
+    """Breeze 音色库（自定义音色 / 声音克隆）与 voice_id 合成。"""
+
+    def _make_wav(self, name: str = "ref.wav") -> Path:
+        path = self.root / name
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b"\x00\x01" * 2400)
+        return path
+
+    @staticmethod
+    def _json_resp(payload, status: int = 200, text: str = ""):
+        return SimpleNamespace(status_code=status, json=lambda: payload, text=text, content=b"")
+
+    def test_voice_id_config_defaults_and_sanitize(self) -> None:
+        self.assertEqual(voice.VOICE_DEFAULTS["BREEZE_VOICE_ID"], "")
+        self.write_config("BREEZE_VOICE_ID = 'zhixia_01'\n")
+        self.assertEqual(voice.get_voice_settings()["BREEZE_VOICE_ID"], "zhixia_01")
+        self.write_config("BREEZE_VOICE_ID = '中文 音色'\n")
+        self.assertEqual(voice.get_voice_settings()["BREEZE_VOICE_ID"], "")
+        by_key = {f.key: f for f in config_schema.FIELDS}
+        self.assertEqual(by_key["BREEZE_VOICE_ID"].kind, "str")
+        self.assertEqual(by_key["BREEZE_VOICE_ID"].default, "")
+
+    def test_synthesize_sends_voice_id_only_when_set(self) -> None:
+        resp = _FakeResponse(b"\x00\x00" * 100, headers={"X-Sample-Rate": "24000"})
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True), \
+             mock.patch("requests.post", return_value=resp) as post:
+            voice.synthesize("你好", voice_id="zhixia", instruction="温柔", cfg_scale=2.0)
+        self.assertEqual(post.call_args.kwargs["data"].get("voice_id"), "zhixia")
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True), \
+             mock.patch("requests.post", return_value=resp) as post:
+            voice.synthesize("你好")
+        self.assertNotIn("voice_id", post.call_args.kwargs["data"])
+
+    def test_synthesize_rejects_invalid_voice_id(self) -> None:
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True):
+            with self.assertRaises(voice.VoiceError):
+                voice.synthesize("你好", voice_id="中文音色")
+
+    def test_synthesize_for_settings_passes_voice_id(self) -> None:
+        calls = []
+
+        def fake_synth(text, **kwargs):
+            calls.append(kwargs)
+            return [0.1] * 2400, 24000
+
+        settings = dict(voice.VOICE_DEFAULTS, BREEZE_VOICE_ID="zhixia")
+        with mock.patch.object(voice, "synthesize", side_effect=fake_synth):
+            voice.synthesize_for_settings("你好。", settings)
+        self.assertEqual(calls[0]["voice_id"], "zhixia")
+
+    def test_list_breeze_voices(self) -> None:
+        payload = [
+            {"id": "zhixia", "frames": 10, "seconds": 3.2, "saved": True, "description": "温柔女声"},
+            {"id": "", "seconds": 1},
+            "junk",
+        ]
+        with mock.patch("requests.get", return_value=self._json_resp(payload)) as get:
+            voices = voice.list_breeze_voices("http://127.0.0.1:8797", timeout=2.0)
+        self.assertEqual([v["id"] for v in voices], ["zhixia"])
+        self.assertTrue(get.call_args.args[0].endswith("/v1/voices"))
+        with mock.patch("requests.get", return_value=self._json_resp({}, status=500)):
+            self.assertEqual(voice.list_breeze_voices("http://127.0.0.1:8797"), [])
+        with mock.patch("requests.get", side_effect=OSError("down")):
+            self.assertEqual(voice.list_breeze_voices("http://127.0.0.1:8797"), [])
+
+    def test_save_breeze_voice_validation(self) -> None:
+        wav = self._make_wav()
+        url = "http://127.0.0.1:8797"
+        with self.assertRaises(voice.VoiceError):
+            voice.save_breeze_voice("中文名", str(wav), "你好", base_url=url)
+        with self.assertRaises(voice.VoiceError):
+            voice.save_breeze_voice("zhixia", str(wav), "  ", base_url=url)
+        with self.assertRaises(voice.VoiceError):
+            voice.save_breeze_voice("zhixia", str(self.root / "missing.wav"), "你好", base_url=url)
+        bad = self._make_wav("ref.mp3")
+        with self.assertRaises(voice.VoiceError):
+            voice.save_breeze_voice("zhixia", str(bad), "你好", base_url=url)
+
+    def test_save_breeze_voice_posts_multipart(self) -> None:
+        wav = self._make_wav()
+        resp = self._json_resp({"id": "zhixia", "seconds": 3.3, "saved": True})
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True), \
+             mock.patch("requests.post", return_value=resp) as post:
+            out = voice.save_breeze_voice("zhixia", str(wav), "你好呀", " 温柔女声 ", base_url="http://127.0.0.1:8797")
+        self.assertEqual(out["id"], "zhixia")
+        args, kwargs = post.call_args
+        self.assertTrue(args[0].endswith("/v1/voices"))
+        self.assertEqual(kwargs["data"]["name"], "zhixia")
+        self.assertEqual(kwargs["data"]["ref_text"], "你好呀")
+        self.assertEqual(kwargs["data"]["description"], "温柔女声")
+        self.assertIn("ref_audio", kwargs["files"])
+        self.assertEqual(kwargs["files"]["ref_audio"][0], "ref.wav")
+
+    def test_save_breeze_voice_errors(self) -> None:
+        wav = self._make_wav()
+        url = "http://127.0.0.1:8797"
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True), \
+             mock.patch("requests.post", return_value=self._json_resp({"error": "bad"}, status=400, text="bad request")):
+            with self.assertRaises(voice.VoiceError) as ctx:
+                voice.save_breeze_voice("zhixia", str(wav), "你好呀", base_url=url)
+            self.assertIn("400", str(ctx.exception))
+        with mock.patch.object(voice.BreezeServer, "health", return_value=False), \
+             mock.patch.object(voice.BreezeServer, "ensure_running", return_value=False):
+            with self.assertRaises(voice.VoiceError):
+                voice.save_breeze_voice("zhixia", str(wav), "你好呀", base_url=url)
+        with mock.patch.object(voice.BreezeServer, "health", return_value=True), \
+             mock.patch("requests.post", side_effect=OSError("boom")):
+            with self.assertRaises(voice.VoiceError):
+                voice.save_breeze_voice("zhixia", str(wav), "你好呀", base_url=url)
+
+    def test_remove_breeze_voice_unloads_and_deletes_file(self) -> None:
+        os.environ["WECHATBOT_BREEZE_DIR"] = str(self.root / "breeze")
+        target = voice.breeze_voices_dir() / "zhixia.breeze"
+        target.write_bytes(b"x")
+        resp = SimpleNamespace(status_code=200, text="{}")
+        with mock.patch("requests.delete", return_value=resp) as delete:
+            out = voice.remove_breeze_voice("zhixia", base_url="http://127.0.0.1:8797")
+        self.assertTrue(out["removed_from_server"])
+        self.assertTrue(out["file_deleted"])
+        self.assertFalse(target.exists())
+        self.assertTrue(delete.call_args.args[0].endswith("/v1/voices/zhixia"))
+
+    def test_remove_breeze_voice_without_server_still_deletes_file(self) -> None:
+        os.environ["WECHATBOT_BREEZE_DIR"] = str(self.root / "breeze")
+        target = voice.breeze_voices_dir() / "offline_voice.breeze"
+        target.write_bytes(b"x")
+        with mock.patch("requests.delete", side_effect=OSError("down")):
+            out = voice.remove_breeze_voice("offline_voice", base_url="http://127.0.0.1:8797")
+        self.assertFalse(out["removed_from_server"])
+        self.assertTrue(out["file_deleted"])
+        self.assertFalse(target.exists())
+        with self.assertRaises(voice.VoiceError):
+            voice.remove_breeze_voice("bad name!")
 
 
 if __name__ == "__main__":

@@ -148,6 +148,7 @@ VOICE_DEFAULTS: dict[str, Any] = {
     "ENABLE_VOICE_TTS": True,
     "BREEZE_SERVER_URL": DEFAULT_BREEZE_URL,
     "BREEZE_AUTO_START": True,
+    "BREEZE_VOICE_ID": "",
     "BREEZE_VOICE_INSTRUCTION": DEFAULT_VOICE_INSTRUCTION,
     "BREEZE_CFG_SCALE": 2.5,
     "VOICE_REPLY_MODE": "收到语音消息时",
@@ -157,6 +158,9 @@ VOICE_DEFAULTS: dict[str, Any] = {
     "VOICE_CALL_MAX_SECONDS": 300,
     "VOICE_MAX_SECONDS": 60,
 }
+
+# Breeze 保存的音色名（.breeze 文件名）：只允许字母、数字、- 和 _，最多 64 个字符
+VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def get_voice_settings() -> dict[str, Any]:
@@ -191,6 +195,9 @@ def get_voice_settings() -> dict[str, Any]:
         merged["BREEZE_SERVER_URL"] = DEFAULT_BREEZE_URL
     if not str(merged.get("BREEZE_VOICE_INSTRUCTION") or "").strip():
         merged["BREEZE_VOICE_INSTRUCTION"] = DEFAULT_VOICE_INSTRUCTION
+    # 音色库音色：留空=按「语音描述」设计音色；非空必须是合法的音色名（否则当作未设置）
+    vid = str(merged.get("BREEZE_VOICE_ID") or "").strip()
+    merged["BREEZE_VOICE_ID"] = vid if vid and VOICE_ID_PATTERN.match(vid) else ""
     mode = str(merged.get("VOICE_REPLY_MODE") or "").strip()
     if mode not in ("关闭", "收到语音消息时", "总是"):
         mode = "收到语音消息时"
@@ -391,12 +398,17 @@ def synthesize(
     instruction: Optional[str] = None,
     cfg_scale: Optional[float] = None,
     seed: Optional[int] = None,
+    voice_id: Optional[str] = None,
     base_url: Optional[str] = None,
     timeout: float = 240.0,
     server_timeout: float = 240.0,
     auto_start: bool = True,
 ) -> tuple[Any, int]:
-    """调用 Breeze TTS 服务合成语音，返回 (float32 单声道 PCM, sample_rate)。"""
+    """调用 Breeze TTS 服务合成语音，返回 (float32 单声道 PCM, sample_rate)。
+
+    voice_id：Breeze 音色库（voices/*.breeze）里的自定义音色名（声音克隆）；留空则按
+    instruction 做「语音设计」（描述音色）。两者可同时给：音色库音色 + instruction 作为语气/风格指导。
+    """
     import requests
 
     text = (text or "").strip()
@@ -410,9 +422,14 @@ def synthesize(
             raise VoiceError("Breeze TTS 服务未启动，且自动启动失败")
     form: dict[str, str] = {
         "text": text,
-        "instruction": str(instruction or settings.get("BREEZE_VOICE_INSTRUCTION") or DEFAULT_VOICE_INSTRUCTION),
+        "instruction": str(instruction if instruction is not None else (settings.get("BREEZE_VOICE_INSTRUCTION") or DEFAULT_VOICE_INSTRUCTION)),
         "cfg_scale": str(cfg_scale if cfg_scale is not None else settings.get("BREEZE_CFG_SCALE", 2.5)),
     }
+    vid = str(voice_id if voice_id is not None else (settings.get("BREEZE_VOICE_ID") or "")).strip()
+    if vid:
+        if not VOICE_ID_PATTERN.match(vid):
+            raise VoiceError(f"音色名不合法: {vid!r}（只能包含字母、数字、- 和 _）")
+        form["voice_id"] = vid
     if seed is not None:
         form["seed"] = str(seed)
     try:
@@ -432,6 +449,148 @@ def synthesize(
     if pcm.size == 0:
         raise VoiceError("Breeze TTS 返回了空音频")
     return pcm, sr
+
+
+# --------------------------------------------------------------------------
+# Breeze 音色库（自定义音色 / 声音克隆，HTTP /v1/voices）
+# --------------------------------------------------------------------------
+def list_breeze_voices(
+    base_url: Optional[str] = None,
+    timeout: float = 5.0,
+    *,
+    auto_start: bool = False,
+) -> list[dict[str, Any]]:
+    """GET /v1/voices：返回 Breeze 音色库里的音色列表。
+
+    每项形如 {"id", "frames", "seconds", "saved", "ref_text", "description", ...}。
+    服务未启动 / 出错时返回 []（设置页刷新列表时不弹错误）。
+    """
+    import requests
+
+    url = str(base_url or get_voice_settings().get("BREEZE_SERVER_URL") or DEFAULT_BREEZE_URL).rstrip("/")
+    if auto_start:
+        server = BreezeServer(url)
+        if not server.health():
+            server.ensure_running(timeout=180.0, auto_start=True)
+    try:
+        resp = requests.get(url + "/v1/voices", timeout=timeout)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [v for v in data if isinstance(v, dict) and str(v.get("id") or "").strip()]
+
+
+def save_breeze_voice(
+    name: str,
+    ref_audio_path: str,
+    ref_text: str,
+    description: str = "",
+    *,
+    base_url: Optional[str] = None,
+    timeout: float = 300.0,
+    auto_start: bool = True,
+) -> dict[str, Any]:
+    """POST /v1/voices：上传参考音频 + 逐字稿，在 Breeze 音色库保存一个自定义音色（<name>.breeze）。
+
+    参数：
+      name           音色名（只能用字母/数字/-/_，≤64 字符，同时是音色 id）
+      ref_audio_path 参考音频 WAV 文件（单声道/立体声均可）
+      ref_text       参考音频里说的内容的逐字稿（越准确克隆越像）
+      description    可选说明文字（≤4096 字节）
+    成功返回服务端 JSON（至少含 id）；失败抛 VoiceError。
+    """
+    import requests
+
+    vid = str(name or "").strip()
+    if not VOICE_ID_PATTERN.match(vid):
+        raise VoiceError("音色名只能包含字母、数字、- 和 _，长度 1~64")
+    text = str(ref_text or "").strip()
+    if not text:
+        raise VoiceError("请填写参考音频对应的文字（逐字稿）")
+    path = Path(str(ref_audio_path or "").strip())
+    if not str(ref_audio_path or "").strip() or not path.is_file():
+        raise VoiceError("找不到参考音频文件（需要 WAV 格式）")
+    if path.suffix.lower() != ".wav":
+        raise VoiceError("参考音频需要是 WAV 格式（.wav）")
+
+    url = str(base_url or get_voice_settings().get("BREEZE_SERVER_URL") or DEFAULT_BREEZE_URL).rstrip("/")
+    server = BreezeServer(url)
+    if not server.health():
+        if auto_start:
+            if not server.ensure_running(timeout=180.0, auto_start=True):
+                raise VoiceError("Breeze TTS 服务未启动，且自动启动失败")
+        else:
+            raise VoiceError("Breeze TTS 服务未启动")
+    form: dict[str, str] = {"name": vid, "ref_text": text}
+    desc = str(description or "").strip()
+    if desc:
+        if len(desc.encode("utf-8")) > 4096:
+            raise VoiceError("音色说明太长（不超过 4096 字节）")
+        form["description"] = desc
+    try:
+        with open(path, "rb") as fh:
+            files = {"ref_audio": (path.name, fh, "audio/wav")}
+            resp = requests.post(url + "/v1/voices", data=form, files=files, timeout=timeout)
+    except Exception as e:
+        raise VoiceError(f"上传音色失败: {e}") from e
+    if resp.status_code not in (200, 201):
+        raise VoiceError(f"Breeze 返回 {resp.status_code}: {resp.text[:200]}")
+    try:
+        data = resp.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("id", vid)
+    log.info("[音色库] 已保存音色 %s（参考音频 %.1fs）", vid, _wav_seconds(path))
+    return data
+
+
+def _wav_seconds(path: Path) -> float:
+    try:
+        with wave.open(str(path), "rb") as w:
+            return w.getnframes() / float(w.getframerate() or 1)
+    except Exception:
+        return 0.0
+
+
+def remove_breeze_voice(
+    voice_id: str,
+    *,
+    base_url: Optional[str] = None,
+    delete_file: bool = True,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """删除自定义音色：DELETE /v1/voices/<id>（只从服务内存卸载）+ 删除 voices/<id>.breeze 文件。
+
+    返回 {"id", "removed_from_server", "file_deleted"}；音色名不合法抛 VoiceError。
+    """
+    import requests
+
+    vid = str(voice_id or "").strip()
+    if not VOICE_ID_PATTERN.match(vid):
+        raise VoiceError("音色名不合法")
+    url = str(base_url or get_voice_settings().get("BREEZE_SERVER_URL") or DEFAULT_BREEZE_URL).rstrip("/")
+    out: dict[str, Any] = {"id": vid, "removed_from_server": False, "file_deleted": False}
+    try:
+        resp = requests.delete(url + "/v1/voices/" + urllib.parse.quote(vid), timeout=timeout)
+        out["removed_from_server"] = resp.status_code == 200
+    except Exception:
+        pass  # 服务没在跑也允许直接删磁盘上的 .breeze 文件
+    if delete_file:
+        target = breeze_voices_dir() / f"{vid}.breeze"
+        try:
+            if target.is_file():
+                target.unlink()
+                out["file_deleted"] = True
+        except OSError as e:
+            raise VoiceError(f"删除音色文件失败: {e}") from e
+    log.info("[音色库] 删除音色 %s: %s", vid, out)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -857,9 +1016,51 @@ def split_voice_text(text: str, max_chars: int = 160) -> list[str]:
 # 微信窗口操作（4.2.x）
 # --------------------------------------------------------------------------
 def find_wechat_main_window() -> Optional[int]:
+    """查找微信主窗口。
+
+    注意：微信收到语音/视频来电时会弹出置顶的「来电托盘窗」（UIA 类 mmui::VOIPTrayWindow），
+    它的 Win32 类名和标题与主窗完全一样（Qt51514QWindowIcon / 微信），但带
+    WS_EX_TOPMOST | WS_EX_TOOLWINDOW 扩展样式，FindWindow 会先命中它。
+    这里枚举所有同 类名+标题 的顶层窗口，排除置顶/工具窗，优先非最小化、面积最大者。
+    """
     try:
         import win32gui
 
+        cands: list[int] = []
+
+        def _cb(h, _arg):
+            try:
+                if win32gui.GetClassName(h) == "Qt51514QWindowIcon" and (win32gui.GetWindowText(h) or "") == "微信":
+                    cands.append(int(h))
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        normal: list[int] = []
+        for h in cands:
+            try:
+                ex = int(win32gui.GetWindowLong(h, -20)) & 0xFFFFFFFF
+            except Exception:
+                ex = 0
+            if ex & 0x88:  # WS_EX_TOPMOST(0x8) | WS_EX_TOOLWINDOW(0x80)
+                continue
+            normal.append(h)
+        if normal:
+            def _score(h: int):
+                try:
+                    r = win32gui.GetWindowRect(h)
+                    area = max(0, r[2] - r[0]) * max(0, r[3] - r[1])
+                except Exception:
+                    area = 0
+                try:
+                    iconic = 1 if win32gui.IsIconic(h) else 0
+                except Exception:
+                    iconic = 0
+                return (iconic, -area)
+
+            normal.sort(key=_score)
+            return normal[0]
         hwnd = win32gui.FindWindow("Qt51514QWindowIcon", "微信")
         return int(hwnd) if hwnd else None
     except Exception:
@@ -1346,6 +1547,7 @@ def synthesize_for_settings(text: str, settings: Optional[dict[str, Any]] = None
             chunk,
             instruction=settings.get("BREEZE_VOICE_INSTRUCTION"),
             cfg_scale=settings.get("BREEZE_CFG_SCALE"),
+            voice_id=settings.get("BREEZE_VOICE_ID") or "",
             base_url=settings.get("BREEZE_SERVER_URL"),
             auto_start=bool(settings.get("BREEZE_AUTO_START", True)),
         )
@@ -1456,6 +1658,12 @@ def _uia_root(hwnd: int):
 
 
 def _find_incoming_call_window_impl(main_hwnd: int) -> Optional[dict[str, Any]]:
+    """枚举微信进程的可见顶层窗口（排除主窗），找带「接听」按钮的来电窗口。
+
+    实测微信 4.2.x：来电时弹出置顶托盘窗（hwnd 属主为微信主进程，Win32 类 Qt51514QWindowIcon、
+    标题「微信」，UIA ClassName=mmui::VOIPTrayWindow / AutomationId=VOIPTrayWindow），
+    树里有 TextControl(aid=voip_caller_name) 来电者昵称 和 ButtonControl「拒绝」「接听」。
+    """
     pids = _weixin_pids()
     if not pids:
         return None
@@ -1473,13 +1681,40 @@ def _find_incoming_call_window_impl(main_hwnd: int) -> Optional[dict[str, Any]]:
             )
         except Exception:
             hits = []
-        if hits:
-            try:
-                rect = hits[0].BoundingRectangle
-                ax, ay = _rect_center(rect)
-            except Exception:
-                ax, ay = 0, 0
-            return {"hwnd": hwnd, "title": title or "", "accept_xy": (ax, ay), "class_name": cls}
+        if not hits:
+            continue
+        caller = ""
+        try:
+            names = _find_controls(
+                root,
+                lambda c: getattr(c, "ControlTypeName", "") == "TextControl"
+                and (getattr(c, "AutomationId", "") or "") == "voip_caller_name",
+                max_depth=14,
+            )
+            if names:
+                caller = str(getattr(names[0], "Name", "") or "").strip()
+        except Exception:
+            caller = ""
+        try:
+            rect = hits[0].BoundingRectangle
+            ax, ay = _rect_center(rect)
+        except Exception:
+            ax, ay = 0, 0
+        try:
+            uia_cls = str(getattr(root, "ClassName", "") or "")
+        except Exception:
+            uia_cls = ""
+        log.info("[语音电话] 发现来电窗口 hwnd=%s caller=%r win32_class=%r uia_class=%r accept_xy=(%s,%s)",
+                 hwnd, caller, cls, uia_cls, ax, ay)
+        return {
+            "hwnd": hwnd,
+            "title": caller or title or "",
+            "caller": caller,
+            "window_title": title or "",
+            "accept_xy": (ax, ay),
+            "class_name": cls,
+            "uia_class": uia_cls,
+        }
     return None
 
 
@@ -1500,6 +1735,36 @@ def _call_window_hwnds(main_hwnd: Optional[int] = None) -> list[tuple[int, str]]
     if not pids:
         return []
     return [(h, t) for h, t, _c in _enum_visible_top_windows(pids, {main_hwnd} if main_hwnd else set())]
+
+
+# 接听后微信弹出的通话窗口标题（实测 4.2.x：'微信音视频通话 '，带尾随空格）
+_CALL_WINDOW_TITLE_KEYWORDS = ("音视频通话", "语音通话", "视频通话")
+
+
+def find_call_window(exclude: Optional[set[int]] = None) -> Optional[int]:
+    """找正在进行的微信通话窗口（接听后出现的「微信音视频通话」独立窗口）。
+
+    实测：点「接听」后，来电托盘窗（mmui::VOIPTrayWindow）立即关闭，
+    同时弹出一个普通的 Qt 顶层窗口（class Qt51514QWindowIcon，title '微信音视频通话 '，
+    exstyle 0x100），里面是头像/昵称/计时和「麦克风已开」「挂断」「扬声器已开」三个圆形按钮。
+    """
+    try:
+        pids = _weixin_pids()
+        if not pids:
+            return None
+        excl: set[int] = set()
+        main_hwnd = find_wechat_main_window()
+        if main_hwnd:
+            excl.add(int(main_hwnd))
+        if exclude:
+            excl |= {int(x) for x in exclude}
+        for hwnd, title, _cls in _enum_visible_top_windows(pids, excl):
+            t = (title or "").strip()
+            if t and any(k in t for k in _CALL_WINDOW_TITLE_KEYWORDS):
+                return int(hwnd)
+    except Exception:
+        pass
+    return None
 
 
 def _find_render_hwnd(parent_hwnd: int) -> Optional[int]:
@@ -1538,6 +1803,14 @@ def _click_call_control_impl(hwnd: int, labels: tuple[str, ...]) -> bool:
             and any(lbl in (getattr(c, "Name", "") or "") for lbl in labels),
             max_depth=14,
         )
+        if not hits:
+            # 兜底：通话窗里「挂断」等按钮可能是自定义控件（Name 带文字但类型不是 ButtonControl）
+            hits = _find_controls(
+                root,
+                lambda c: any(lbl in (getattr(c, "Name", "") or "") for lbl in labels)
+                and getattr(c, "ControlTypeName", "") not in ("WindowControl", "PaneControl", "GroupControl"),
+                max_depth=14,
+            )
     except Exception:
         hits = []
     if not hits:
@@ -1608,9 +1881,19 @@ class VoiceCallService(threading.Thread):
                     self.log.warning("点击「接听」失败")
                     return
                 self.log.info("已接听 %s 的语音电话", caller)
+                # 接听后托盘来电窗会关闭，换成「微信音视频通话」通话窗口；等它出现
+                call_hwnd = hwnd
+                deadline = time.time() + 6.0
+                while time.time() < deadline:
+                    found = find_call_window(exclude={hwnd})
+                    if found:
+                        call_hwnd = int(found)
+                        break
+                    time.sleep(0.25)
+                self.log.info("通话窗口: hwnd=%s%s", call_hwnd, "" if call_hwnd != hwnd else "（未找到通话窗口，沿用托盘窗）")
                 time.sleep(1.0)
                 self._greet(caller, settings, cable)
-                self._conversation_loop(hwnd, caller, settings, cable)
+                self._conversation_loop(call_hwnd, caller, settings, cable)
         except Exception as e:
             self.log.warning("语音电话处理异常: %s", e)
         finally:

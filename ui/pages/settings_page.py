@@ -314,7 +314,8 @@ GROUP_CARD_PLANS: dict[str, dict[str, Any]] = {
             ("full", "BREEZE_SERVER_URL"),
             ("toggle", "BREEZE_AUTO_START"),
             ("full", "BREEZE_VOICE_INSTRUCTION"),
-            ("pair", "BREEZE_CFG_SCALE", "ENABLE_VOICE_ASR"),
+            ("full", "BREEZE_CFG_SCALE"),
+            ("toggle", "ENABLE_VOICE_ASR"),
             ("toggle", "ENABLE_VOICE_CALL_ANSWER"),
             ("full", "VOICE_CALL_GREETING"),
             ("full", "VOICE_CALL_MAX_SECONDS"),
@@ -1024,6 +1025,20 @@ class SettingsPage(QWidget):
                 (lambda v, c=combo: c.setCurrentIndex(max(0, c.findText("" if v is None else str(v))))),
                 combo,
                 combo.currentIndexChanged.connect,
+                None,
+            )
+
+        if kind == "bool":
+            # 兜底：bool 字段应放进 ("toggle", KEY) 行；若被误放进 pair/full 行，
+            # 这里也渲染成开关（getter 返回 bool），避免退化成显示 True/False 的文本框
+            # 导致表单永远处于「有未保存的修改」状态。
+            switch = ToggleSwitch(bool(value))
+            return (
+                switch,
+                (lambda s=switch: bool(s.isChecked())),
+                (lambda v, s=switch: s.setChecked(bool(v))),
+                switch,
+                switch.toggled.connect,
                 None,
             )
 
@@ -2139,6 +2154,9 @@ class SettingsPage(QWidget):
         layout.addWidget(hline())
 
         planned: set[str] = set()
+        # 「自定义音色」下拉框由下方 _build_voice_panel 接管，不再生成普通输入框
+        if group_id == "voice":
+            planned.add("BREEZE_VOICE_ID")
         for spec in plan.get("rows", ()):
             kind = spec[0]
             if kind == "toggle" and len(spec) >= 2 and spec[1] in fmap:
@@ -2231,6 +2249,9 @@ class SettingsPage(QWidget):
         # 自动检测更新：只读状态（update_state.json；检查/下载按钮在「关于」页）
         elif group_id == "update":
             layout.addWidget(self._build_update_group_panel())
+        # 自定义音色：Breeze 音色库选择 / 试听 / 声音克隆 / 删除
+        elif group_id == "voice":
+            layout.addWidget(self._build_voice_panel())
         return card
 
     def _navigate(self, page_id: str) -> None:
@@ -2572,6 +2593,451 @@ class SettingsPage(QWidget):
         self._refresh_moments_status()
 
     # ================================================================== life / global memory / friend accept (4.6.0)
+    # ================================================================== custom voice panel (4.9.1)
+    def _build_voice_panel(self) -> QWidget:
+        """「自定义音色」面板：选择 / 试听 / 新建（声音克隆）/ 删除 Breeze 音色库里的音色。"""
+        frame = QFrame()
+        frame.setObjectName("sectionCard")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
+
+        self._voice_list: list[dict[str, Any]] = []
+        self._voice_list_ok = False
+        self._voice_pending_value = str(self._build_values.get("BREEZE_VOICE_ID", "") or "").strip()
+        self._voice_threads: dict[str, Any] = {}
+        self._voice_busy: set[str] = set()
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(7)
+        head.addWidget(IconLabel("sparkles", "secondary", 14), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(make_label("自定义音色（Breeze 音色库 · 声音克隆）", "cardTitle"), 1)
+        self.voice_count_label = make_label("音色库：读取中…", "hint")
+        head.addWidget(self.voice_count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(head)
+
+        # 当前音色下拉框（绑定配置键 BREEZE_VOICE_ID）
+        field = next((f for f in GROUP_MAP["voice"].fields if f.key == "BREEZE_VOICE_ID"), None)
+        combo = QComboBox()
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        combo.setMinimumHeight(34)
+        self._voice_combo = combo
+        if field is not None:
+            layout.addWidget(
+                self._wrap_form(
+                    field,
+                    combo,
+                    lambda c=combo: str(c.currentData() or ""),
+                    self._set_voice_combo_value,
+                    combo,
+                    combo.currentIndexChanged.connect,
+                    None,
+                    "message",
+                )
+            )
+        else:  # pragma: no cover - schema 缺字段时的兜底
+            layout.addWidget(combo)
+        self._populate_voice_combo(select=self._voice_pending_value)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
+        self.voice_refresh_btn = AppButton("刷新音色库", "ghost", icon_name="refresh-cw", icon_tone="secondary", icon_size=14, height=32)
+        self.voice_refresh_btn.setToolTip("重新读取 Breeze 服务的音色库（GET /v1/voices）")
+        self.voice_refresh_btn.clicked.connect(lambda _=False: self._refresh_voice_list())
+        self.voice_audition_btn = AppButton("试听所选音色", "secondary", icon_name="play", icon_tone="secondary", icon_size=14, height=32)
+        self.voice_audition_btn.setToolTip("用当前选中的音色（或「音色 / 语气描述」）合成一句话并本机播放")
+        self.voice_audition_btn.clicked.connect(self._audition_voice)
+        self.voice_delete_btn = AppButton("删除所选音色", "danger", icon_name="trash-2", icon_tone="danger", icon_size=14, height=32)
+        self.voice_delete_btn.setToolTip("删除当前选中的自定义音色（同时卸载服务里的音色并删除 .breeze 文件）")
+        self.voice_delete_btn.clicked.connect(self._delete_voice_clicked)
+        btn_row.addWidget(self.voice_refresh_btn)
+        btn_row.addWidget(self.voice_audition_btn)
+        btn_row.addWidget(self.voice_delete_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        self.voice_status_label = make_label("", "hint", wrap=True, selectable=True)
+        layout.addWidget(self.voice_status_label)
+        layout.addWidget(hline())
+
+        # 新建自定义音色（声音克隆：参考音频 + 逐字稿）
+        layout.addWidget(make_label("新建自定义音色（声音克隆：参考音频 + 逐字稿）", "fieldLabel"))
+        ref_row = QWidget()
+        ref_layout = QHBoxLayout(ref_row)
+        ref_layout.setContentsMargins(0, 0, 0, 0)
+        ref_layout.setSpacing(8)
+        self.voice_ref_path_edit = QLineEdit()
+        self.voice_ref_path_edit.setPlaceholderText("选择或粘贴参考音频 .wav 的路径")
+        self.voice_ref_path_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        ref_pick_btn = AppButton("选择 WAV…", "secondary", icon_name="folder-open", icon_tone="secondary", icon_size=14, height=32)
+        ref_pick_btn.clicked.connect(self._pick_voice_ref_audio)
+        ref_layout.addWidget(self.voice_ref_path_edit, 1)
+        ref_layout.addWidget(ref_pick_btn, 0)
+        layout.addWidget(FormField("参考音频（WAV）", ref_row, "5~15 秒清晰人声效果最好；单声道 / 立体声均可，建议不超过 30 秒"))
+
+        self.voice_ref_text_edit = QLineEdit()
+        self.voice_ref_text_edit.setPlaceholderText("参考音频里说的原话（逐字稿），例如：你好呀，今天也要开心。")
+        self.voice_ref_text_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addWidget(FormField("参考音频逐字稿", self.voice_ref_text_edit, "逐字稿要和参考音频里说的话一致，越准确克隆越像"))
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        self.voice_name_edit = QLineEdit()
+        self.voice_name_edit.setPlaceholderText("英文 / 数字 / - / _，例如 zhixia")
+        self.voice_name_edit.setMaxLength(64)
+        self.voice_name_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.voice_desc_edit = QLineEdit()
+        self.voice_desc_edit.setPlaceholderText("可选，例如：温柔女声")
+        self.voice_desc_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        grid.addWidget(FormField("音色名（只能用字母、数字、-、_）", self.voice_name_edit, "音色名同时是音色 id，不能包含中文或空格"), 0, 0)
+        grid.addWidget(FormField("音色说明（可选）", self.voice_desc_edit, "仅用于在选择列表里区分音色"), 0, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+
+        save_row = QHBoxLayout()
+        save_row.setContentsMargins(0, 0, 0, 0)
+        save_row.setSpacing(8)
+        self.voice_save_btn = AppButton("保存到 Breeze 音色库", "secondary", icon_name="upload", icon_tone="secondary", icon_size=14, height=32)
+        self.voice_save_btn.setToolTip("上传参考音频 + 逐字稿，在 Breeze 音色库保存一个自定义音色并可立即选用")
+        self.voice_save_btn.clicked.connect(self._save_new_voice_clicked)
+        save_row.addWidget(self.voice_save_btn)
+        save_row.addStretch(1)
+        layout.addLayout(save_row)
+        self.voice_save_status_label = make_label("", "hint", wrap=True, selectable=True)
+        layout.addWidget(self.voice_save_status_label)
+
+        QTimer.singleShot(0, lambda: self._refresh_voice_list(quiet=True))
+        return frame
+
+    def _set_voice_status(self, text: str, *, error: bool = False, target: str = "voice") -> None:
+        attr = "voice_status_label" if target == "voice" else "voice_save_status_label"
+        label = getattr(self, attr, None)
+        if label is None:
+            return
+        label.setText(str(text or ""))
+        label.setObjectName("errorText" if error else "hint")
+        repolish(label)
+
+    def _set_voice_combo_value(self, value: Any) -> None:
+        self._voice_pending_value = str(value or "").strip()
+        self._populate_voice_combo(select=self._voice_pending_value)
+
+    def _populate_voice_combo(self, select: str | None = None) -> None:
+        combo = getattr(self, "_voice_combo", None)
+        if combo is None:
+            return
+        if select is None:
+            if combo.count() > 0:
+                current = str(combo.currentData() or "").strip()
+            else:
+                current = str(getattr(self, "_voice_pending_value", "") or "").strip()
+        else:
+            current = str(select or "").strip()
+        self._voice_pending_value = current
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("不使用音色库 · 按上方「音色 / 语气描述」设计音色", "")
+            seen: set[str] = set()
+            for item in getattr(self, "_voice_list", []) or []:
+                vid = str(item.get("id") or "").strip()
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                label = vid
+                try:
+                    secs = float(item.get("seconds") or 0)
+                except Exception:
+                    secs = 0.0
+                if secs > 0:
+                    label += f" · {secs:.1f} 秒"
+                desc = str(item.get("description") or "").strip()
+                if desc:
+                    label += f" · {desc[:24]}"
+                combo.addItem(label, vid)
+            if current and current not in seen:
+                if getattr(self, "_voice_list_ok", False):
+                    label = f"{current}（音色库列表里没找到，保留当前值）"
+                else:
+                    label = f"{current}（音色库未连接，保留当前值）"
+                combo.addItem(label, current)
+            index = combo.findData(current)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def _refresh_voice_list(self, select: str | None = None, *, quiet: bool = False) -> None:
+        """后台读取 Breeze 音色库（GET /v1/voices）并刷新下拉框。"""
+        combo = getattr(self, "_voice_combo", None)
+        if combo is None or "list" in getattr(self, "_voice_busy", set()):
+            return
+        self._voice_busy.add("list")
+        btn = getattr(self, "voice_refresh_btn", None)
+        if btn is not None:
+            btn.setEnabled(False)
+        count_label = getattr(self, "voice_count_label", None)
+        if count_label is not None:
+            count_label.setText("音色库：读取中…")
+        if not quiet:
+            self._set_voice_status("正在读取 Breeze 音色库…")
+
+        def job() -> dict[str, Any]:
+            from app import voice as voice_mod
+
+            try:
+                cfg = config_store.load_config()
+            except Exception:
+                cfg = {}
+            url = str(cfg.get("BREEZE_SERVER_URL") or "http://127.0.0.1:8797").strip()
+            server = voice_mod.BreezeServer(url)
+            if not server.health(timeout=1.5):
+                return {"running": False, "voices": []}
+            return {"running": True, "voices": voice_mod.list_breeze_voices(url, timeout=8.0)}
+
+        def done(result: Any) -> None:
+            self._voice_busy.discard("list")
+            if btn is not None:
+                btn.setEnabled(True)
+            data = result if isinstance(result, dict) else {}
+            running = bool(data.get("running"))
+            voices = [v for v in (data.get("voices") or []) if isinstance(v, dict) and str(v.get("id") or "").strip()]
+            was_ok = bool(getattr(self, "_voice_list_ok", False))
+            self._voice_list = voices
+            self._voice_list_ok = running
+            if select is not None:
+                self._populate_voice_combo(select=select)
+            else:
+                self._populate_voice_combo()
+            if count_label is not None:
+                count_label.setText(f"音色库：{len(voices)} 个" if running else "音色库：服务未运行")
+            if not running:
+                if not quiet or not was_ok:
+                    self._set_voice_status(
+                        "Breeze TTS 服务未运行，暂时读不到音色库。先启动 Bot（或点「试听 / 保存」时会按「自动启动 Breeze 服务」设置自动拉起），启动后点「刷新音色库」。",
+                        error=not quiet,
+                    )
+                return
+            if quiet and voices:
+                return
+            if voices:
+                self._set_voice_status(f"已读取音色库：{len(voices)} 个自定义音色。选好后点「试听所选音色」听听看，满意后点右上角「保存设置」生效。")
+            else:
+                self._set_voice_status("音色库是空的。可以在下方用参考音频（WAV）+ 逐字稿新建一个自定义音色；不选音色则按「音色 / 语气描述」设计音色。")
+
+        def failed(message: str) -> None:
+            self._voice_busy.discard("list")
+            if btn is not None:
+                btn.setEnabled(True)
+            self._voice_list_ok = False
+            self._populate_voice_combo()
+            if count_label is not None:
+                count_label.setText("音色库：读取失败")
+            self._set_voice_status(f"读取音色库失败：{message}", error=True)
+
+        self._voice_threads["list"] = run_task(self, job, done, failed)
+
+    def _pick_voice_ref_audio(self) -> None:
+        edit = getattr(self, "voice_ref_path_edit", None)
+        start_dir = str(Path.home())
+        if edit is not None:
+            current = edit.text().strip()
+            if current and Path(current).parent.is_dir():
+                start_dir = str(Path(current).parent)
+        file_path, _selected = QFileDialog.getOpenFileName(self, "选择参考音频（WAV）", start_dir, "WAV 音频 (*.wav);;所有文件 (*)")
+        if file_path and edit is not None:
+            edit.setText(file_path)
+
+    def _audition_voice(self) -> None:
+        if "audition" in getattr(self, "_voice_busy", set()):
+            return
+        combo = getattr(self, "_voice_combo", None)
+        vid = str(combo.currentData() or "").strip() if combo is not None else ""
+        try:
+            values = self._collect_values()
+        except Exception:
+            values = {}
+        instruction = values.get("BREEZE_VOICE_INSTRUCTION")
+        cfg_scale = values.get("BREEZE_CFG_SCALE")
+        base_url = values.get("BREEZE_SERVER_URL")
+        auto_start = bool(values.get("BREEZE_AUTO_START", True))
+        sample = "你好呀，我是知夏。这是我的新声音，听起来怎么样？" if vid else "你好呀，我是知夏，这是我现在的声音～"
+        self._voice_busy.add("audition")
+        btn = getattr(self, "voice_audition_btn", None)
+        if btn is not None:
+            btn.setEnabled(False)
+        if vid:
+            self._set_voice_status(f"正在用音色「{vid}」合成试听音频…（首次合成要加载模型，可能需要 1~2 分钟）")
+        else:
+            self._set_voice_status("正在按「音色 / 语气描述」合成试听音频…（首次合成要加载模型，可能需要 1~2 分钟）")
+
+        def job() -> dict[str, Any]:
+            from app import voice as voice_mod
+
+            pcm, sr = voice_mod.synthesize(
+                sample,
+                instruction=instruction,
+                cfg_scale=cfg_scale,
+                voice_id=vid,
+                base_url=base_url,
+                auto_start=auto_start,
+                server_timeout=200.0,
+                timeout=240.0,
+            )
+            seconds = float(voice_mod.pcm_duration(pcm, sr))
+            voice_mod.play_pcm(pcm, sr)
+            return {"seconds": seconds, "voice": vid}
+
+        def done(result: Any) -> None:
+            self._voice_busy.discard("audition")
+            if btn is not None:
+                btn.setEnabled(True)
+            data = result if isinstance(result, dict) else {}
+            secs = float(data.get("seconds") or 0)
+            name = str(data.get("voice") or "")
+            who = f"音色「{name}」" if name else "「音色 / 语气描述」设计音色"
+            self._set_voice_status(f"试听完成：{who}，{secs:.1f} 秒。满意后点右上角「保存设置」，之后语音消息 / 语音电话都用这个音色。")
+
+        def failed(message: str) -> None:
+            self._voice_busy.discard("audition")
+            if btn is not None:
+                btn.setEnabled(True)
+            self._set_voice_status(f"试听失败：{message}", error=True)
+
+        self._voice_threads["audition"] = run_task(self, job, done, failed)
+
+    def _save_new_voice_clicked(self) -> None:
+        if "save" in getattr(self, "_voice_busy", set()):
+            return
+        name = self.voice_name_edit.text().strip()
+        ref_path = self.voice_ref_path_edit.text().strip()
+        ref_text = self.voice_ref_text_edit.text().strip()
+        desc = self.voice_desc_edit.text().strip()
+        from app import voice as voice_mod
+
+        if not voice_mod.VOICE_ID_PATTERN.match(name):
+            self._set_voice_status("音色名只能包含字母、数字、- 和 _，长度 1~64（不能使用中文或空格）。", error=True, target="save")
+            self.voice_name_edit.setFocus()
+            return
+        if not ref_path or not Path(ref_path).is_file():
+            self._set_voice_status("请先选择参考音频（WAV 文件）。", error=True, target="save")
+            return
+        if Path(ref_path).suffix.lower() != ".wav":
+            self._set_voice_status("参考音频需要是 WAV 格式（.wav）。", error=True, target="save")
+            return
+        if not ref_text:
+            self._set_voice_status("请填写参考音频对应的逐字稿（参考音频里说的原话）。", error=True, target="save")
+            self.voice_ref_text_edit.setFocus()
+            return
+        self._voice_busy.add("save")
+        self.voice_save_btn.setEnabled(False)
+        self._set_voice_status("正在上传参考音频并保存音色…（Breeze 需要分析参考音频，通常几秒到几十秒）", target="save")
+
+        def job() -> dict[str, Any]:
+            try:
+                cfg = config_store.load_config()
+            except Exception:
+                cfg = {}
+            res = voice_mod.save_breeze_voice(
+                name,
+                ref_path,
+                ref_text,
+                desc,
+                base_url=cfg.get("BREEZE_SERVER_URL"),
+                auto_start=bool(cfg.get("BREEZE_AUTO_START", True)),
+                timeout=300.0,
+            )
+            return res if isinstance(res, dict) else {"id": name}
+
+        def done(result: Any) -> None:
+            self._voice_busy.discard("save")
+            self.voice_save_btn.setEnabled(True)
+            data = result if isinstance(result, dict) else {}
+            vid = str(data.get("id") or name)
+            voices = [v for v in getattr(self, "_voice_list", []) or [] if str(v.get("id") or "") != vid]
+            item: dict[str, Any] = {"id": vid, "description": desc, "saved": True}
+            try:
+                secs = float(data.get("seconds") or 0)
+                if secs > 0:
+                    item["seconds"] = secs
+            except Exception:
+                pass
+            voices.append(item)
+            self._voice_list = voices
+            self._voice_list_ok = True
+            self._populate_voice_combo(select=vid)
+            try:
+                self._on_edited()
+            except Exception:
+                pass
+            count_label = getattr(self, "voice_count_label", None)
+            if count_label is not None:
+                count_label.setText(f"音色库：{len(voices)} 个")
+            self._set_voice_status(f"已保存音色「{vid}」并自动选中。可以先点「试听所选音色」听听；满意后点右上角「保存设置」正式生效（Bot 动态读取配置，无需重启）。")
+            self._set_voice_status(f"音色「{vid}」已保存到 Breeze 音色库（{voice_mod.breeze_voices_dir()}）。", target="save")
+
+        def failed(message: str) -> None:
+            self._voice_busy.discard("save")
+            self.voice_save_btn.setEnabled(True)
+            self._set_voice_status(f"保存音色失败：{message}", error=True, target="save")
+
+        self._voice_threads["save"] = run_task(self, job, done, failed)
+
+    def _delete_voice_clicked(self) -> None:
+        combo = getattr(self, "_voice_combo", None)
+        vid = str(combo.currentData() or "").strip() if combo is not None else ""
+        if not vid:
+            self._set_voice_status("当前选中的是「不使用音色库」，没有可删除的音色。")
+            return
+        if "delete" in getattr(self, "_voice_busy", set()):
+            return
+        if not confirm(
+            self,
+            "删除自定义音色",
+            f"确定从 Breeze 音色库删除音色「{vid}」吗？\n\n会同时删除 voices 目录下的 {vid}.breeze 文件，删除后无法恢复。",
+            confirm_text="删除音色",
+            danger=True,
+        ):
+            return
+        self._voice_busy.add("delete")
+        self._set_voice_status(f"正在删除音色「{vid}」…")
+
+        def job() -> dict[str, Any]:
+            from app import voice as voice_mod
+
+            try:
+                cfg = config_store.load_config()
+            except Exception:
+                cfg = {}
+            return voice_mod.remove_breeze_voice(vid, base_url=cfg.get("BREEZE_SERVER_URL"))
+
+        def done(result: Any) -> None:
+            self._voice_busy.discard("delete")
+            data = result if isinstance(result, dict) else {}
+            if bool(data.get("removed_from_server")) or bool(data.get("file_deleted")):
+                self._voice_list = [v for v in getattr(self, "_voice_list", []) or [] if str(v.get("id") or "") != vid]
+                self._populate_voice_combo(select="")
+                try:
+                    self._on_edited()
+                except Exception:
+                    pass
+                count_label = getattr(self, "voice_count_label", None)
+                if count_label is not None:
+                    count_label.setText(f"音色库：{len(self._voice_list)} 个")
+                self._set_voice_status(f"已删除音色「{vid}」，并取消选择。点右上角「保存设置」生效。")
+            else:
+                self._set_voice_status(f"没找到音色「{vid}」：服务端没有这个音色，voices 目录下也没有同名 .breeze 文件。", error=True)
+
+        def failed(message: str) -> None:
+            self._voice_busy.discard("delete")
+            self._set_voice_status(f"删除音色失败：{message}", error=True)
+
+        self._voice_threads["delete"] = run_task(self, job, done, failed)
+
     def _build_life_panel(self) -> QWidget:
         """「活人感与全局记忆」只读状态（life_state.json / global_memory.json），缺失/损坏均容错。"""
         frame = QFrame()
@@ -3695,6 +4161,8 @@ class SettingsPage(QWidget):
         self._refresh_moments_status()
         self._refresh_life_status()
         self.refresh_update_status()
+        if hasattr(self, "_voice_combo"):
+            self._refresh_voice_list(quiet=True)
 
     # ================================================================== errors
     def _show_error(self, message: str) -> None:

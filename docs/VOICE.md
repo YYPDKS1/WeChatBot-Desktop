@@ -2,6 +2,7 @@
 
 v4.9.0 起，WeChatBot 接入本地 **Breeze TTS**（合成）与 **SenseVoice**（识别），
 让微信机器人可以发送语音消息、自动接听语音电话并用合成语音说话。
+v4.9.2 起修复「撤销修改」等确认弹窗点不动的问题；v4.9.1 起支持 **自定义音色**（Breeze 音色库 `voices\*.breeze`，声音克隆：参考音频 + 逐字稿）。
 
 ## 1. 需要准备的本机资源
 
@@ -29,20 +30,43 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 | `VOICE_MAX_SECONDS` | `60` | 单条语音消息最长时长（微信上限 60 秒，超出截断并淡出） |
 | `BREEZE_SERVER_URL` | `http://127.0.0.1:8797` | 本地 Breeze 服务地址 |
 | `BREEZE_AUTO_START` | `True` | 服务未运行时自动拉起 |
-| `BREEZE_VOICE_INSTRUCTION` | 温柔亲和年轻女性文案 | 传给 Breeze TTS 的音色/语气描述 |
+| `BREEZE_VOICE_ID` | 空 | 4.9.1：Breeze 音色库里的自定义音色名（字母/数字/`-`/`_`，≤64 字符）；留空 = 按 `BREEZE_VOICE_INSTRUCTION` 做语音设计。设置页用下拉框选择（面板内管理） |
+| `BREEZE_VOICE_INSTRUCTION` | 温柔亲和年轻女性文案 | 传给 Breeze TTS 的音色/语气描述；选用音色库音色时作为语气/风格指导 |
 | `BREEZE_CFG_SCALE` | `2.5` | 描述贴合度（0.5–5） |
 | `ENABLE_VOICE_ASR` | `True` | 用本机 SenseVoice 识别收到的语音消息 / 电话里对方说的话 |
 | `ENABLE_VOICE_CALL_ANSWER` | `True` | 自动接听语音电话 |
 | `VOICE_CALL_GREETING` | `喂？知夏在呢，怎么啦～` | 接通后的开场白 |
 | `VOICE_CALL_MAX_SECONDS` | `300` | 单次通话最长秒数，超过自动挂断 |
 
-## 3. 聊天指令
+## 3. 自定义音色（声音克隆，4.9.1）
+
+设置页「消息与群聊 → 语音」卡片底部有「自定义音色（Breeze 音色库 · 声音克隆）」面板：
+
+- **音色下拉框**（绑定 `BREEZE_VOICE_ID`）：第一项「不使用音色库 · 按上方『音色 / 语气描述』设计音色」为空值；其余项来自 `GET /v1/voices`（显示 `音色名 · 参考时长 · 说明`）。选中后仍可保留 instruction 作为语气/风格指导，点右上角「保存设置」后语音消息、语音电话都用这个音色。
+- **刷新音色库**：重新读取 `GET /v1/voices`（不会自动拉起 Breeze；服务没运行时提示「服务未运行」）。
+- **试听所选音色**：不等保存，直接用当前下拉选项 + 表单里当前的「音色 / 语气描述」与 CFG 值调用 `POST /v1/audio/speech` 合成一句并本机扬声器播放（首次合成需要加载模型约 1~2 分钟；服务未运行时按 `BREEZE_AUTO_START` 自动拉起）。
+- **新建自定义音色**：参考音频（WAV，5~15 秒清晰人声最佳，上传前要求存在且扩展名 `.wav`）+ 参考音频逐字稿（`ref_text`，须与参考音频说的话一致）+ 音色名（只能字母/数字/`-`/`_`，≤64 字符，即音色 id，如 `zhixia`）+ 可选说明（≤4096 字节）→ `POST /v1/voices`（multipart：`ref_audio`、`ref_text`、`name`、`description`）。Breeze 在 `breeze\voices\` 保存 `<name>.breeze` 并立即生效；保存成功后界面自动选中该音色并标记为未保存修改，点「保存设置」写入 `config.py` 后生效。
+- **删除所选音色**：确认后 `DELETE /v1/voices/<id>`（只从服务内存卸载）+ 删除 `breeze\voices\<id>.breeze` 文件（不可恢复），并把下拉框重置为「不使用音色库」。
+
+`app/voice.py` 对应封装：
+
+| 函数 | 请求 | 说明 |
+| --- | --- | --- |
+| `list_breeze_voices(base_url, timeout=5, auto_start=False)` | `GET /v1/voices` | 返回 `[{id, frames, seconds, encode_ms, saved, ref_text, description, metadata}]`，过滤非法项；服务不可用返回 `[]` |
+| `save_breeze_voice(name, ref_audio_path, ref_text, description="", ...)` | `POST /v1/voices`（multipart） | 校验音色名 / 逐字稿 / WAV 文件后上传，成功返回服务端 JSON（含 `id`、`seconds` 等），失败抛 `VoiceError` |
+| `remove_breeze_voice(voice_id, ...)` | `DELETE /v1/voices/<id>` + 删文件 | 返回 `{id, removed_from_server, file_deleted}`；服务没在跑也允许直接删 `.breeze` 文件 |
+
+合成链路：`synthesize(..., voice_id=...)` 把 `voice_id` 作为 form 字段附加到 `POST /v1/audio/speech`；`synthesize_for_settings()` 从配置读取 `BREEZE_VOICE_ID` 透传（非法音色名会被 `get_voice_settings()` 清空，避免把坏值传给服务端；未知 id 服务端返回 404，不会静默回退）。
+
+> 注意：音色名不能包含中文或空格（Breeze 服务端限制，`VOICE_ID_PATTERN = ^[A-Za-z0-9_-]{1,64}$`）；参考音频建议单人、无背景音乐；克隆效果取决于参考音频质量与逐字稿准确度。实测（2026-12-22 本机 Breeze 服务）：3.36 秒参考音频保存 0.5 秒完成 → 列表可见 → 带 `voice_id` 合成成功 → 未知音色 404 → 删除后 `voices\` 清理干净。
+
+## 4. 聊天指令
 
 - `/语音 你想说的话` —— 立即用 Breeze TTS 合成并发送一条语音消息（60 秒内）。
 - `/语音回复 开` / `/语音回复 总是` / `/语音回复 关` —— 设置 `VOICE_REPLY_MODE`（“开”=收到语音消息时用语音回）。
 - `/接听电话 开` / `/接听电话 关` —— 开关自动接听语音电话。
 
-## 4. 工作流程
+## 5. 工作流程
 
 ### 发送语音消息（`app.voice.send_voice_text`）
 
@@ -61,18 +85,25 @@ breeze-server.exe models\breeze-tts-2-q8_0.gguf --host 127.0.0.1 --port 8797 --w
 
 后台守护线程 `VoiceCallWatcher` 每 1.2 秒轮询：
 
-1. 枚举微信进程的可见顶层窗口（排除主窗 `Qt51514QWindowIcon/微信`），在全新 UIA 线程里找名字含「接听」的按钮 → 存在即视为来电弹窗。
-2. 临时把默认麦克风切到 `CABLE Output`，鼠标点击「接听」。
-3. 播放开场白 `VOICE_CALL_GREETING`。
-4. 用默认扬声器的 **WASAPI loopback** 采集“微信里对方的声音”→ 能量 VAD（100ms 帧，静音 0.7s 切句）→ SenseVoice 识别 → `_voice_call_reply`（DeepSeek 生成简短口语回复）→ Breeze TTS → 播到 `CABLE Input`（注入麦克风）。
-5. 通话窗口消失 / 超过 `VOICE_CALL_MAX_SECONDS`（点「挂断」）→ 结束并恢复默认麦克风。
+1. **主窗识别**：枚举所有 `Qt51514QWindowIcon` + 标题「微信」的顶层窗口，排除带 `WS_EX_TOPMOST(0x8) | WS_EX_TOOLWINDOW(0x80)` 的置顶/工具窗。⚠️ 来电托盘窗与主窗**同名同类**，`FindWindow("Qt51514QWindowIcon","微信")` 在来电时会先命中托盘窗，不能直接用。
+2. **来电检测**：枚举微信进程（主窗 PID）的可见顶层窗口（排除主窗），在全新 UIA 线程里找 `ButtonControl` 名称含「接听」的窗口。实测微信 4.2.x 来电托盘窗：
+   - Win32：类 `Qt51514QWindowIcon`、标题 `微信`、扩展样式 `0x188`，位于屏幕右下角（1920×1080 下 rect `(1610,926,1926,1040)`）；
+   - UIA：`WindowControl ClassName='mmui::VOIPTrayWindow' AutomationId='VOIPTrayWindow'`，内部有 `TextControl(aid=voip_caller_name)` 来电者昵称、`TextControl 'xxx邀请你语音通话.'`、`ButtonControl '拒绝'` / `ButtonControl '接听'`（`mmui::XButton`，接听中心 `(1891,1005)`）。
+3. 临时把默认麦克风切到 `CABLE Output`，鼠标点击「接听」（点击前 `bring_to_front` 并校验前台；`_click_call_control_impl` 优先找 `ButtonControl`，找不到时兜底找任意非容器控件）。
+4. 接听后托盘窗关闭，微信弹出**通话窗**：Win32 类 `Qt51514QWindowIcon`、标题 `微信音视频通话 `（带尾随空格）、扩展样式 `0x100`，里面是头像/昵称/计时 + 「麦克风已开」「挂断」「扬声器已开」三个圆形按钮。`find_call_window()` 按标题关键字（音视频通话 / 语音通话 / 视频通话）找到它，之后的存活判断、对话循环、挂断都用它的句柄（实测点接听后 1 秒内出现）。
+5. 播放开场白 `VOICE_CALL_GREETING`。
+6. 用默认扬声器的 **WASAPI loopback** 采集“微信里对方的声音”→ 能量 VAD（100ms 帧，静音 0.7s 切句）→ SenseVoice 识别 → `_voice_call_reply`（DeepSeek 生成简短口语回复）→ Breeze TTS → 播到 `CABLE Input`（注入麦克风）。
+7. 通话窗口消失（对方挂断）/ 超过 `VOICE_CALL_MAX_SECONDS`（在通话窗里点「挂断」）→ 结束并恢复默认麦克风。
 
-## 5. 已知限制与排查
+## 6. 已知限制与排查
 
 - 发送语音要求微信 4.2.x（`mmui::ChatInputView` 结构）与 VB-Cable；没有 `CABLE Output / CABLE Input` 会直接报错。
 - 微信窗口被别的程序抢占前台时，点击会被“激活窗口”那一下吃掉：代码里每次点击前都会 `bring_to_front` 并校验 `GetForegroundWindow()`，失败会重试。若连续失败，切一下别的会话再切回即可恢复输入栏状态（`send_voice` 内置重试）。
 - 发语音过程中**不要**把鼠标挪去点别的窗口或最小化微信（会中断录音）。
-- 默认麦克风必须是 `CABLE Output` 才能让微信录到 TTS 声音（程序在发送期间自动切换，结束后恢复）。原默认麦克风为不可用设备（如坏掉的蓝牙免提）时，微信点「发语音」会弹「未能录制音频，请稍后再试」。
-- 语音电话的来电窗口 UI 未能在开发机上用真实来电验证，探测逻辑是通用的“找名字含 接听 的按钮”；若微信改版导致窗口/按钮名变化，可能接不到，需要按新 UI 调整 `_ACCEPT_LABELS` / `_HANGUP_LABELS`。
+- 默认麦克风必须是 `CABLE Output` 才能让微信录到 TTS 声音（程序在发送/接听期间自动切换，结束后恢复）。原默认麦克风为不可用设备（如坏掉的蓝牙免提）时，微信点「发语音」会弹「未能录制音频，请稍后再试」。
+- 语音电话链路已用真实来电验证（2026-12-22）：来电检测 → 接听 → 切换通话窗 → 开场白 → 对方说话 loopback 识别（SenseVoice 识别出 “Hello hello.”）→ 回声回复经虚拟麦克风播回。若微信改版导致窗口/按钮名变化，可调整 `_ACCEPT_LABELS` / `_HANGUP_LABELS` / `_CALL_WINDOW_TITLE_KEYWORDS`。
 - 电话对话中 AI 播报期间如果对方插话可能被截断（当前未做打断/回声消除，仅靠 loopback 静音判断切句）。
-- 测试：`tests/test_voice.py` 覆盖文本清洗、WAV/重采样、合成请求（mock）、发送流程与语音电话对话循环（fake 设备）。
+- 若来电时默认麦克风原本就是 `CABLE Output`（比如声卡默认设备被系统改成了虚拟声卡），接听后仍能工作，但通话结束不会“恢复”成真实麦克风——建议把系统默认录音设备设成真实麦克风。
+- 自定义音色：音色名只能用字母 / 数字 / `-` / `_`（不能用中文或空格）；删除音色会同时删掉 `voices\<id>.breeze` 文件，不可恢复；试听使用本机默认播放设备，合成期间需等待（首次会拉起 Breeze 加载模型）。
+- 测试：`tests/test_voice.py`（60 项）覆盖文本清洗、WAV/重采样、合成请求（mock）、voice_id 透传与音色库列表/保存/删除（mock）、发送流程与语音电话对话循环（fake 设备）；全量 413 项通过（2026-12-22）。
+- 4.9.2：修复主窗口刷新标题栏时抢焦点导致模态弹窗（如设置页「撤销修改」确认框）点不动、关不掉的问题；修复「启用语音识别」开关误显示为文本框导致设置页一直提示「有未保存的修改」的问题。

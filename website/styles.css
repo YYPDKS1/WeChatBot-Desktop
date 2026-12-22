@@ -229,7 +229,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 
 /* ---------- features ---------- */
 .feature-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-.voice-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.voice-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
 .feature-card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-lg);
   padding: 24px 22px 22px; display: flex; flex-direction: column; gap: 10px;

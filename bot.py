@@ -4670,7 +4670,7 @@ def _handle_photo_request(user_id, sender_name, username, merged_message, photo_
     """4.6.1: 处理“发我自拍/照片/风景照/九宫格”请求。
 
     与普通画图不同：这是明确的“要她的照片”，不再交给 AI 自由发挥（模型会入戏拒绝/拖延），
-    而是按数量生成：自拍用固定外貌（与之前发给对方 的照片一致）+ 多种场景；风景用预设生活化场景；
+    而是按数量生成：自拍用固定外貌（与之前发给 2 的照片一致）+ 多种场景；风景用预设生活化场景；
     最多 9 张；先发一句自然回应，再逐张生成发送，最后统一说明并写入一轮上下文。
     """
     started = time.time() if started is None else started

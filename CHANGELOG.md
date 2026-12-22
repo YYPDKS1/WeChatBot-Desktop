@@ -7,6 +7,28 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.9.2 (2026年12月22日)
+- **修复设置页「撤销修改」确认弹窗点不动 / 关不掉（也影响保存提示等其它弹窗）**
+  - 根因：`ui/main_window.py` 的 `_apply_native_frame()` 用 `SetWindowPos(..., SWP_FRAMECHANGED)` 刷新标题栏配色时缺少 `SWP_NOACTIVATE`，每次主窗口被激活都会把焦点抢回主窗口；而 `changeEvent` 在每次 `WindowActivate` 时又会重新排队 `_apply_native_frame()`，于是打开模态弹窗（如「撤销修改」确认框）后主窗口与弹窗反复抢焦点（数百次/秒），对话框上的真实鼠标点击被 Qt 丢弃，按钮和关闭全部无效。
+  - 修复：`SetWindowPos` 增加 `SWP_NOACTIVATE`（不再抢激活）；`changeEvent` 增加护栏——`QApplication.activeModalWidget()` 非空（有模态对话框打开）时不再排队刷新。
+  - 验证：隔离数据目录 + 源码环境下，真实鼠标点击「继续编辑」6/6 次正常关闭（修复前 0/6），事件日志无激活乒乓。
+- **修复设置页永远显示「● 有未保存的修改」**
+  - 根因：`ui/pages/settings_page.py` 语音分组把布尔字段 `ENABLE_VOICE_ASR` 放进了 `pair` 行，`_build_control` 对 bool 无分支，退化成文本框显示 `True`（getter 返回字符串 `'True'` ≠ 已加载的 `True`），保存后仍为脏、撤销修改永远可用。
+  - 修复：该字段改为 `("toggle", "ENABLE_VOICE_ASR")` 开关行；`_build_control` 增加 `kind == "bool"` 兜底分支（渲染为开关），以后 bool 字段误放进 pair/full 行也不会变成文本框。
+- 测试：全量 413 项通过；重新打包 `dist\WeChatBot.exe` 与 `release\WeChatBot_Setup_4.9.2.exe`；版本 4.9.2。
+
+## v4.9.1 (2026年12月22日)
+- **自定义音色（Breeze 音色库 · 声音克隆）**
+  - 配置新增 `BREEZE_VOICE_ID`（默认空 = 按 `BREEZE_VOICE_INSTRUCTION` 做语音设计；非空 = Breeze 音色库保存的音色名，只允许字母 / 数字 / `-` / `_`、≤64 字符，非法值自动忽略）；`CONFIG_SCHEMA_VERSION` 仍为 3，旧 config.py 自动补默认值。
+  - `app/voice.py`：`synthesize()` 新增 `voice_id` 参数（`POST /v1/audio/speech` 增加 `voice_id` form 字段，可与 `instruction` 同时使用作为语气指导；未知音色服务端返回 404 不会静默回退）；`synthesize_for_settings()` 透传 `BREEZE_VOICE_ID`，语音消息与语音电话自动使用所选音色；新增 Breeze 音色库 API 封装：`list_breeze_voices()`（`GET /v1/voices`）、`save_breeze_voice()`（`POST /v1/voices` multipart：`ref_audio` + `ref_text` + `name` + 可选 `description`）、`remove_breeze_voice()`（`DELETE /v1/voices/<id>` 卸载服务音色 + 删除 `voices/<id>.breeze`）。
+  - 设置页「语音」卡片底部新增「自定义音色（Breeze 音色库 · 声音克隆）」面板：下拉选择音色库音色（绑定 `BREEZE_VOICE_ID`）、刷新音色库、试听所选音色（按当前表单的「音色 / 语气描述」与 CFG 现场合成并本机播放，不写入配置）、新建音色（选择参考 WAV + 参考音频逐字稿 + 音色名 / 说明 → 保存到 Breeze 音色库并自动选中）、删除所选音色（确认后卸载并删除 `.breeze` 文件，不可恢复）。
+  - 已用本机 Breeze 服务实测：`POST /v1/voices` 保存 3.36 秒参考音频 → `GET /v1/voices` 可见 → 带 `voice_id` 合成成功 → 未知音色 404 → `remove_breeze_voice` 后 `voices/` 清理干净；设置页面板在离屏模式下实测新建音色 / 校验 / 自动选中。
+- **语音电话真实来电修复（2026-12-22）**
+  - `find_wechat_main_window()`：按扩展样式排除来电托盘窗（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`），修复来电时 `FindWindow("Qt51514QWindowIcon", "微信")` 先命中同名托盘窗、导致找不到主窗与「接听」按钮的问题。
+  - 来电窗口探测读取 `voip_caller_name` 作为来电者昵称；新增 `find_call_window()` 按标题关键字（音视频通话 / 语音通话 / 视频通话）定位接听后的通话窗，`_handle_call` 的开场白、对话循环、存活检测改用通话窗句柄；`_click_call_control_impl` 找不到 `ButtonControl` 时兜底任意同名非容器控件。
+  - 真实来电联调已验证：检测来电 → 点「接听」→ 切换通话窗 → 播开场白 → 扬声器回环采集 → SenseVoice 识别（“Hello hello.”）→ DeepSeek 回复 → TTS 播回。
+- 测试：`tests/test_voice.py` 新增 10 项（voice_id 配置/合成/透传、音色库列表/保存校验/上传/删除，共 60 项），全量 413 项通过；同步更新 `docs/VOICE.md`、`readme.md`、`使用说明.md`、`installer.iss`、`tools/version_info.txt`；重新打包 `dist\WeChatBot.exe` 与 `release\WeChatBot_Setup_4.9.1.exe`；版本 4.9.1。
+
 ## v4.9.0 (2026年12月21日)
 - **Breeze TTS 语音功能（语音消息 / 自动接听语音电话）**
   - 新增 `app/voice.py`：本地 Breeze TTS 服务管理（`/health` 检查 + 按需拉起 `breeze-server.exe`）、`POST /v1/audio/speech` 合成（24kHz s16le PCM）、文本清洗与分句、时长裁剪（默认 ≤60 秒）、WAV 读写。
@@ -65,7 +87,7 @@
 ## v4.6.1 (2026年12月18日)
 - **修复“要自拍/照片/风景照/九宫格时不肯发”**
   - `app/imagegen.py` 新增照片请求识别：`你的自拍呢`、`发我几张自拍`、`发我几张风景照`、`今天拍的照片记得发给我`、`我要九宫格，六张风景三张自拍`、`看看你长什么样` 等；支持中文数字/“几张”/九宫格计数，单次最多 9 张；不误判过去式提及、评价、看图、发朋友圈打算、`/画图` 命令。
-  - `bot.py` 新增 `_handle_photo_request`：这类请求不再交给普通 AI（避免入戏拒绝/拖延/“再等等”），直接按数量用本地 ComfyUI 生成并逐张发送；自拍沿用之前发给对方 的外观（21 岁、黑色长直发、冷白肤色、米白针织开衫、胶片感）与 6 个场景，风景 6 个预设场景；先回一句、发完汇总并写入一轮上下文。
+  - `bot.py` 新增 `_handle_photo_request`：这类请求不再交给普通 AI（避免入戏拒绝/拖延/“再等等”），直接按数量用本地 ComfyUI 生成并逐张发送；自拍沿用之前发给 2 的外观（21 岁、黑色长直发、冷白肤色、米白针织开衫、胶片感）与 6 个场景，风景 6 个预设场景；先回一句、发完汇总并写入一轮上下文。
   - `AI_IMAGE_HINT` 强化：对方要自拍/照片/风景照/九宫格或让用 AI 生成时不要拒绝；普通 AI 回复仍支持最多 2 个 `[画图]` 标记；`/画图`/普通画图流程不变。
   - 清理全局记忆中“不发自拍/自拍不满意删除/再等等/是AI助手”等冲突事实（自动备份 `global_memory.json.bak_461_*`），照片发出后补记已完成事实。
   - 修复目标是让 Bot 在收到请求时自行生成发送；排查过程中曾直接发送部分图片，用户澄清后已停止，之后不再由人工代发（详见 `docs/RELEASE_4.6.1_VERIFICATION.md`）。

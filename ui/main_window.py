@@ -662,8 +662,12 @@ class MainWindow(QMainWindow):
             # caption color is applied immediately and not on the next redraw.
             try:
                 user32 = ctypes.windll.user32
-                SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0004, 0x0020
-                user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED)
+                # SWP_NOACTIVATE 必须带上：SetWindowPos 会激活目标窗口，若在模态对话框
+                # （如「撤销修改」确认弹窗）打开时执行，会把焦点从弹窗抢回主窗口；主窗口
+                # 的 WindowActivate 又会在 changeEvent 里再次排队 _apply_native_frame，
+                # 形成两个窗口反复抢焦点的死循环，导致弹窗按钮点不动、关不掉。
+                SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0004, 0x0020, 0x0010
+                user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
                 try:
                     user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0100 | 0x0080)
                 except Exception:
@@ -690,6 +694,10 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event: Any) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowActivate) and self.isActiveWindow():
+            # 有模态对话框（确认/提示弹窗）打开时不刷新主窗口边框：此时主窗口不应处于激活态，
+            # 若因为句柄调用被动激活，再排队 _apply_native_frame 会和弹窗反复抢焦点。
+            if QApplication.activeModalWidget() is not None:
+                return
             QTimer.singleShot(0, self._apply_native_frame)
             QTimer.singleShot(180, self._apply_native_frame)
 
