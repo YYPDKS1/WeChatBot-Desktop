@@ -52,6 +52,8 @@ from app import global_memory as global_memory_api
 from app import global_brain as global_brain_api
 # Breeze TTS 语音（4.9.0）：语音消息发送 / 语音电话接听 / SenseVoice 识别
 from app import voice as voice_api
+# 全局 Agent（4.10.0）：跨会话转告（文字/图片/语音）/ 发朋友圈 / 微信全局操作
+from app import wechat_agent
 
 # DeepSeek 官方 API 辅助模块（app/deepseek.py）：模型/端点/Key 解析、服务端工具与 extra_body 构建
 from app.deepseek import (
@@ -1917,6 +1919,7 @@ def _handle_response_error(error_info, user_id, attempt, label, is_assistant=Fal
 
 _IMAGE_HINT_LOGGED = False
 _VOICE_HINT_LOGGED = False
+_GLOBAL_AGENT_HINT_LOGGED = False
 
 
 def get_deepseek_response(message, user_id, store_context=True, is_summary=False, max_tokens=None,
@@ -1936,6 +1939,7 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
     """
     global _IMAGE_HINT_LOGGED
     global _VOICE_HINT_LOGGED
+    global _GLOBAL_AGENT_HINT_LOGGED
     try:
         logger.info(f"调用 Chat API - ID: {user_id}, 是否存储上下文: {store_context}, 消息: {message[:100]}...") # 日志记录消息片段
 
@@ -2008,6 +2012,23 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
                             )
                 except Exception as hint_err:
                     logger.warning(f"追加发语音提示失败: {hint_err}")
+
+            # 全局 Agent 提示（4.10.0）：仅常规聊天注入。由模型自己判断用户是否在让它“真的去做事”
+            # （发朋友圈 / 转告别人 / 给别人发消息·语音·图片 / 查聊天记录 / 通过好友申请…），
+            # 需要时在回复里写 [全局: 任务]，系统会调用全局 Agent 真正执行。
+            if not is_summary and not str(message or '').startswith('[语音通话]') and '触发主动发消息：' not in str(message or ''):
+                try:
+                    ga_hint = wechat_agent.global_agent_hint()
+                    if ga_hint:
+                        system_msg = messages_to_send[0]
+                        system_msg["content"] = str(system_msg.get("content") or "") + ga_hint
+                        if not _GLOBAL_AGENT_HINT_LOGGED:
+                            _GLOBAL_AGENT_HINT_LOGGED = True
+                            logger.info(
+                                "全局 Agent 已启用：AI 回复可用 [全局: 任务] 标记把任务交给全局 Agent 执行。"
+                            )
+                except Exception as hint_err:
+                    logger.warning(f"追加全局 Agent 提示失败: {hint_err}")
 
             # 2. 管理并检索聊天历史记录
             with queue_lock: # 确保对 chat_contexts 的访问是线程安全的
@@ -4445,6 +4466,300 @@ def _handle_workspace_message(user_id, sender_name, username, merged_message):
 
 
 # ============================================================================
+# 全局 Agent 集成（4.10.0：跨会话转告 / 模型自主发图 / 微信全局任务）
+# ============================================================================
+
+def _wechat_listen_names():
+    """监听列表 LISTEN_LIST 里的聊天对象名（去重、按配置顺序）。"""
+    try:
+        listen = get_dynamic_config('LISTEN_LIST', LISTEN_LIST) or LISTEN_LIST or []
+    except Exception:
+        listen = LISTEN_LIST or []
+    if not isinstance(listen, (list, tuple)):
+        return []
+    names = []
+    for entry in listen:
+        if isinstance(entry, (list, tuple)):
+            name = str(entry[0]).strip() if entry else ''
+        elif isinstance(entry, str):
+            name = entry.strip()
+        else:
+            name = ''
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _wechat_agent_post_moment(user_id, task_text='', *, text='', count=1, privacy=''):
+    """全局 Agent 的 post_moment 工具实现：文案 → 选图/补拍 → 发布 → 记录状态。
+
+    与聊天发朋友圈（_handle_moments_chat_action）同一套流水线，只是不单独发 ack
+    （总结由 Agent 统一给出），并且文案可由模型直接指定。
+    """
+    started = time.time()
+    cfg = _moments_read_config()
+    now_dt = datetime.now()
+    want_nine = int(count or 1) >= 9
+    privacy_value = moments_api.normalize_privacy(
+        privacy or cfg.get('privacy') or '公开', default=cfg.get('privacy') or '公开'
+    )
+    request_text = str(task_text or '').strip() or '发一条朋友圈'
+
+    # 结合当前全局约定（上下文里在聊九宫格等）自动升级为九宫格（与聊天发朋友圈一致）
+    if not want_nine:
+        try:
+            facts_text = global_memory_api.format_global_memory_for_prompt(
+                GLOBAL_MEMORY_FILE, max_facts=20, max_chars=1200
+            ) or ''
+        except Exception:
+            facts_text = ''
+        try:
+            brain = global_brain_api.load_brain(GLOBAL_BRAIN_FILE)
+            if _should_promote_moments_nine(brain, request_text, facts_text):
+                want_nine = True
+                logger.info(f"全局 Agent 发朋友圈：结合当前全局约定升级为九宫格 - 用户 '{user_id}'")
+        except Exception as e:
+            logger.debug(f"全局 Agent 朋友圈九宫格判断失败（忽略）: {e}")
+
+    action_id = ''
+    try:
+        _action = global_brain_api.begin_action(
+            "moments", user_id, detail="发一条九宫格朋友圈" if want_nine else "发一条朋友圈",
+            count=9 if want_nine else 1, privacy=_brain_privacy(user_id), path=GLOBAL_BRAIN_FILE,
+        )
+        action_id = str(_action.get("id") or "")
+    except Exception as e:
+        logger.debug(f"全局 Agent 创建朋友圈行动记录失败（忽略）: {e}")
+
+    def _cancelled():
+        if not action_id:
+            return False
+        try:
+            return bool(global_brain_api.action_cancel_requested(action_id, path=GLOBAL_BRAIN_FILE).get("cancel"))
+        except Exception:
+            return False
+
+    def _finish(status, detail=''):
+        if not action_id:
+            return
+        try:
+            global_brain_api.finish_action(action_id, status=status, detail=detail, path=GLOBAL_BRAIN_FILE)
+        except Exception as e:
+            logger.debug(f"全局 Agent 结束朋友圈行动记录失败（忽略）: {e}")
+
+    # 1) 文案：模型/用户指定了就用，否则自动写
+    moment_text = str(text or '').strip()
+    state = None
+    if not moment_text:
+        try:
+            state = moments_api.load_state(MOMENTS_STATE_FILE, now=now_dt)
+            recent_texts = moments_api.recent_post_texts(state, limit=5)
+        except Exception:
+            state = None
+            recent_texts = []
+        try:
+            moment_text = _moments_generate_text(
+                cfg.get('prompt') or moments_api.DEFAULT_MOMENTS_PROMPT,
+                recent_texts, now_dt, request_text=request_text,
+            )
+        except Exception as e:
+            logger.error(f"全局 Agent 发朋友圈：生成文案失败 - 用户 '{user_id}': {e}")
+            _finish("error", "文案生成失败")
+            return {"ok": False, "error": f"朋友圈文案没想好，没有发布：{str(e)[:100]}"}
+    if _cancelled():
+        _finish("canceled", "用户叫停")
+        return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
+
+    # 2) 图片：复用工作区已有照片，不够再补拍/生成
+    try:
+        decision = {"count": 9 if want_nine else 1, "counts_explicit": False, "privacy": privacy_value}
+        images, selfie_count, landscape_count, reused, generated = _select_moments_assets(
+            user_id, decision, want_nine=want_nine, cleaned=request_text, cancel_check=_cancelled
+        )
+    except _GlobalActionCancelled:
+        _finish("canceled", "用户叫停")
+        return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
+    except Exception as e:
+        logger.error(f"全局 Agent 发朋友圈：准备图片失败 - 用户 '{user_id}': {e}", exc_info=True)
+        images, selfie_count, landscape_count, reused, generated = [], 0, 0, 0, 0
+    if _cancelled():
+        _finish("canceled", "用户叫停")
+        return {"ok": False, "error": "用户叫停，没有发布朋友圈"}
+    if want_nine and not images:
+        _finish("error", "九宫格图片准备失败")
+        return {"ok": False, "error": "九宫格的照片没准备好，没有发布"}
+
+    # 3) 发布（单次尝试，失败不自动重试）
+    logger.info(
+        f"全局 Agent 发朋友圈：准备发布 - 用户 '{user_id}'，隐私={privacy_value}，图片={len(images)} 张"
+        f"（自拍 {selfie_count} / 风景 {landscape_count}，复用 {reused}，新生成 {generated}）"
+    )
+    ok, retryable, err = _moments_publish(moment_text, image_paths=images, privacy=privacy_value)
+    if not ok:
+        logger.error(f"全局 Agent 发朋友圈失败 - 用户 '{user_id}': {err}（retryable={retryable}）")
+        _finish("error", f"发布失败：{str(err)[:120]}")
+        return {"ok": False, "error": f"朋友圈没发出去：{str(err)[:160]}"}
+
+    # 4) 记录朋友圈状态（自动朋友圈避免重复 / 复用文案）
+    try:
+        if state is None:
+            state = moments_api.load_state(MOMENTS_STATE_FILE, now=now_dt)
+        _moments_record_success(
+            state, slot=f"agent:{int(time.time())}", text=moment_text, privacy=privacy_value,
+            image=(images[0] if images else ""), source="chat", now_epoch=time.time(),
+        )
+        moments_api.save_state(MOMENTS_STATE_FILE, state, now=now_dt)
+    except Exception as e:
+        logger.debug(f"记录全局 Agent 朋友圈状态失败（忽略）: {e}")
+    if want_nine and images:
+        try:
+            _replace_photo_promise_facts(f"{selfie_count + landscape_count}张")
+        except Exception as e:
+            logger.debug(f"替换拍照承诺记忆失败（忽略）: {e}")
+    _finish("done", f"已发布 {len(images)} 张图朋友圈")
+    logger.info(
+        f"⏱ 全局 Agent 发朋友圈完成 - 用户 '{user_id}': {len(images)} 张图，复用 {reused}，新生成 {generated}，"
+        f"耗时 {time.time() - started:.2f}s"
+    )
+    return {
+        "ok": True, "text": moment_text, "images": len(images), "privacy": privacy_value,
+        "selfie": selfie_count, "landscape": landscape_count,
+    }
+
+
+def _wechat_agent_gateway(user_id, *, listen_names=None, workspace=None):
+    """组装全局 Agent 网关：绑定当前聊天的微信客户端 + 语音/朋友圈/记忆/生图回调。"""
+    wx_obj = globals().get('wx')
+    names = list(listen_names) if listen_names is not None else _wechat_listen_names()
+
+    def _publish_moment(text, privacy, count, task_text):
+        return _wechat_agent_post_moment(user_id, task_text, text=text, count=count, privacy=privacy)
+
+    def _send_voice(chat_name, text):
+        try:
+            settings = voice_api.get_voice_settings()
+        except Exception:
+            settings = None
+        return voice_api.send_voice_text(chat_name, text, settings=settings)
+
+    def _remember(text, importance):
+        added = global_memory_api.add_facts(
+            [{'text': text, 'importance': importance}], source='wechat-agent', path=GLOBAL_MEMORY_FILE,
+        )
+        return {'ok': True, 'added': len(added or [])}
+
+    def _generate_image(prompt, ws):
+        return imagegen.generate_image(prompt, ws, orientation='landscape')
+
+    return wechat_agent.WeChatGateway(
+        wx_obj,
+        listen_chats=names,
+        current_chat=str(user_id or ''),
+        workspace=workspace,
+        publish_moment=_publish_moment,
+        send_voice=_send_voice,
+        remember=_remember,
+        generate_image=_generate_image,
+    )
+
+
+def _run_wechat_agent_task(user_id, sender_name, username, original_message, task, *, store_round=True):
+    """同步执行一次全局 Agent 任务并发送自然语言总结。
+
+    store_round=True：命令 / 自然语言入口（前面没有 AI 回复）→ 写一轮 user task + assistant summary；
+    store_round=False：AI 回复里 [全局: ...] 标记入口 → 仅发送总结，由调用方合并并替换最后一条 assistant 上下文。
+    """
+    started = time.time()
+    cleaned = workspace_agent.strip_chat_envelope(original_message) or str(original_message or '').strip()
+    listen_names = _wechat_listen_names()
+    try:
+        ws = workspace_api.ensure_wechat_workspace(user_id)
+    except Exception as e:
+        logger.warning(f"全局 Agent：获取工作区失败，将不带工作区继续 (用户 {user_id}): {e}")
+        ws = None
+    try:
+        role_prompt = get_user_prompt(user_id) or ''
+    except Exception as e:
+        logger.warning(f"全局 Agent：读取角色 prompt 失败 (用户 {user_id}): {e}")
+        role_prompt = ''
+    history = _workspace_recent_messages(user_id, limit=8)
+    gateway = _wechat_agent_gateway(user_id, listen_names=listen_names, workspace=ws)
+
+    logger.info(
+        f"开始全局 Agent 任务 - 用户 '{user_id}': {str(task)[:100]}... "
+        f"（监听列表: {'、'.join(listen_names) or '空'}；历史 {len(history)} 条）"
+    )
+
+    def _fail(msg):
+        try:
+            _workspace_send_text(user_id, sender_name, username, cleaned, msg, False)
+            sent = True
+        except Exception:
+            sent = False
+        return {
+            'handled': True, 'reply_sent': sent, 'label': '全局Agent失败',
+            'elapsed': time.time() - started, 'summary': '', 'actions': [],
+        }
+
+    try:
+        result = wechat_agent.run_wechat_task(
+            task, gateway, chat_name=user_id, system_prompt=role_prompt, context_messages=history,
+        )
+    except wechat_agent.WeChatAgentError as e:
+        logger.error(f"全局 Agent 任务失败 - 用户 '{user_id}'（耗时 {time.time() - started:.2f}s）: {e}")
+        return _fail(f"全局任务执行失败：{_workspace_safe_text(str(e)[:200])}")
+    except Exception as e:
+        logger.error(f"全局 Agent 任务异常 - 用户 '{user_id}'（耗时 {time.time() - started:.2f}s）: {e}", exc_info=True)
+        return _fail(f"全局任务执行失败：{_workspace_safe_text(str(e)[:200])}")
+
+    elapsed = time.time() - started
+    summary = str(result.get('reply') or '').strip() or '全局任务已完成。'
+    actions = list(result.get('actions') or [])
+    ok = _workspace_send_text(user_id, sender_name, username, cleaned, summary, False)
+    if store_round:
+        _store_context_round(user_id, task, summary)
+    logger.info(
+        f"⏱ 全局 Agent 任务完成 - 用户 '{user_id}': 耗时 {elapsed:.2f}s | rounds={result.get('rounds')} | "
+        f"工具调用={result.get('tool_calls')} | 成功发送类操作={len(actions)} | 动作={actions}"
+    )
+    return {
+        'handled': True, 'reply_sent': bool(ok), 'label': '全局Agent', 'elapsed': elapsed,
+        'summary': summary, 'actions': actions,
+    }
+
+
+def _handle_wechat_agent_message(user_id, sender_name, username, merged_message):
+    """全局 Agent 入口：显式 /全局 命令，或自然语言全局请求（转告 / 查记录 / 好友申请…）。
+
+    未命中返回 None（继续走原有的全局行动/工作区/画图/普通聊天路由）。
+    """
+    try:
+        cleaned = workspace_agent.strip_chat_envelope(merged_message)
+    except Exception:
+        cleaned = str(merged_message or '').strip()
+    if not cleaned:
+        return None
+    started = time.time()
+    is_cmd, cmd_task = wechat_agent.parse_global_command(cleaned)
+    if is_cmd:
+        task = cmd_task
+    else:
+        listen_names = _wechat_listen_names()
+        try:
+            hit = wechat_agent.is_global_request(cleaned, listen_names=listen_names, current_chat=str(user_id))
+        except Exception as e:
+            logger.warning(f"全局 Agent 意图判断失败 (用户 {user_id}): {e}")
+            hit = False
+        if not hit:
+            return None
+        task = cleaned
+    if not str(task or '').strip():
+        ok = _workspace_send_text(user_id, sender_name, username, cleaned, wechat_agent.GLOBAL_AGENT_USAGE, False)
+        return {'handled': True, 'reply_sent': ok, 'label': '全局Agent用法', 'elapsed': time.time() - started}
+    return _run_wechat_agent_task(user_id, sender_name, username, merged_message, task, store_round=True)
+
+
+# ============================================================================
 # 图像生成集成（/画图 命令、自然语言、AI 回复里的 [画图: ...] 自动配图）
 # ============================================================================
 _IMAGE_USAGE_TEXT = (
@@ -5425,6 +5740,34 @@ def process_user_messages(user_id):
     tool_labels = []
 
     try:
+        # --- 4.10.0：全局 Agent（/全局 命令，或“转告某人 / 查聊天记录 / 通过好友申请”等自然语言全局请求）
+        #     必须排在全局行动/工作区/画图之前：例如“转告333今晚七点见”不能被朋友圈正则误吞 ---
+        if not is_auto_message:
+            _ga_t0 = time.time()
+            try:
+                _ga_outcome = _handle_wechat_agent_message(user_id, sender_name, username, merged_message)
+            except Exception as e:
+                logger.error(f"全局 Agent 处理异常 (用户 {user_id}): {e}", exc_info=True)
+                try:
+                    _workspace_send_text(
+                        user_id, sender_name, username, merged_message,
+                        f"全局任务执行失败：{_workspace_safe_text(str(e)[:160])}", False,
+                    )
+                except Exception:
+                    pass
+                _ga_outcome = {
+                    'handled': True, 'reply_sent': True, 'label': '全局Agent失败', 'elapsed': time.time() - _ga_t0,
+                }
+            if _ga_outcome is not None:
+                _ga_elapsed = float(_ga_outcome.get('elapsed') or (time.time() - _ga_t0))
+                model_elapsed += _ga_elapsed
+                timing_reply_sent = bool(_ga_outcome.get('reply_sent'))
+                tool_labels = [str(_ga_outcome.get('label') or '全局Agent')]
+                logger.info(
+                    f"⏱ 全局 Agent - 用户 '{sender_name}': 耗时 {_ga_elapsed:.2f}s | {tool_labels[0]}"
+                )
+                return
+
         # --- 4.8.0：全局行动路由（先理解“发朋友圈/发九宫格/发照片”的真实意图） ---
         if not is_auto_message:
             _action_t0 = time.time()
@@ -5566,6 +5909,18 @@ def process_user_messages(user_id):
                 except Exception as voice_mark_err:
                     logger.warning(f"解析语音标记失败 (用户 {user_id}): {voice_mark_err}")
                     _voice_marker = False
+                # 4.10.0：解析 AI 的 [全局: 任务] 委派标记（模型自己判断“这件事要真的去做”）
+                _global_task = ''
+                try:
+                    _reply_no_global, _global_task = wechat_agent.split_global_marker(reply)
+                    if _global_task:
+                        reply = _reply_no_global
+                        logger.info(
+                            f"AI 回复含全局 Agent 标记，交给全局 Agent 执行 (用户 {user_id}): {_global_task[:120]}"
+                        )
+                except Exception as gm_err:
+                    logger.warning(f"解析全局 Agent 标记失败 (用户 {user_id}): {gm_err}")
+                    _global_task = ''
                 # 处理 AI 回复里的 [画图: ...] 自动配图标记：始终先移除标记，再发送/存储
                 try:
                     clean_reply, image_markers = imagegen.split_image_markers(reply)
@@ -5573,61 +5928,94 @@ def process_user_messages(user_id):
                     logger.warning(f"解析画图标记失败 (用户 {user_id}): {img_split_err}")
                     clean_reply, image_markers = reply, []
                 if not image_markers:
-                    clean_reply = reply  # 无画图标记：保持（已去掉 [语音] 标记的）回复原样（含原有空白）
-                if image_markers or _voice_marker:
-                    if image_markers:
-                        logger.info(f"AI 回复含 {len(image_markers)} 个画图标记，已从文本中移除: {image_markers}")
-                    # 先更新已存储的 assistant 上下文，确保后续历史不含标记
-                    _replace_last_assistant_context(user_id, clean_reply)
-                if image_markers:
-                    if clean_reply:
+                    clean_reply = reply  # 无画图标记：保持（已去掉 [语音]/[全局] 标记的）回复原样（含原有空白）
+                if _global_task:
+                    # 先发模型自己的文字回应（若有），再同步执行全局 Agent 任务，最后合并为一条 assistant 上下文
+                    _ga_first_text = str(clean_reply or '').strip()
+                    if _ga_first_text:
                         _t = time.time()
-                        send_reply(user_id, sender_name, username, merged_message, clean_reply, voice_reply=voice_reply)
+                        send_reply(user_id, sender_name, username, merged_message, _ga_first_text, voice_reply=voice_reply)
                         send_elapsed += time.time() - _t
                         timing_reply_sent = True
-                    _auto_img_t0 = time.time()
+                    _ga_marker_t0 = time.time()
                     try:
-                        img_stats = _handle_auto_image_markers(
-                            user_id, sender_name, username, merged_message, clean_reply, image_markers
+                        _ga_res = _run_wechat_agent_task(
+                            user_id, sender_name, username, merged_message, _global_task, store_round=False,
                         )
-                    except Exception as auto_img_err:
-                        logger.error(f"自动配图处理异常 (用户 {user_id}): {auto_img_err}", exc_info=True)
-                        img_stats = {
-                            'elapsed': time.time() - _auto_img_t0,
-                            'sent': 0,
-                            'failed': len(image_markers),
-                            'caption_sent': False,
+                    except Exception as ga_err:
+                        logger.error(f"全局 Agent 标记任务异常 (用户 {user_id}): {ga_err}", exc_info=True)
+                        _ga_res = {
+                            'summary': f"全局任务执行失败：{_workspace_safe_text(str(ga_err)[:160])}",
+                            'actions': [],
                             'reply_sent': False,
                         }
-                        try:
-                            _workspace_send_text(
-                                user_id, sender_name, username, merged_message,
-                                f"配图生成失败：{_workspace_safe_text(str(auto_img_err)[:160])}", True,
-                            )
-                            img_stats['reply_sent'] = True
-                        except Exception:
-                            pass
-                    image_elapsed += float(img_stats.get('elapsed') or (time.time() - _auto_img_t0))
-                    if img_stats.get('reply_sent'):
+                    model_elapsed += time.time() - _ga_marker_t0
+                    _ga_summary = str(_ga_res.get('summary') or '').strip()
+                    _combined = "\n".join(p for p in (_ga_first_text, _ga_summary) if p)
+                    _replace_last_assistant_context(user_id, _combined or '（已执行全局任务）')
+                    if _ga_summary:
+                        _brain_note_assistant(user_id, _ga_summary)
+                    if _ga_res.get('reply_sent') or _ga_first_text:
                         timing_reply_sent = True
-                    if img_stats.get('sent') or img_stats.get('failed'):
-                        tool_labels.append(
-                            f"配图(成{img_stats.get('sent', 0)}/败{img_stats.get('failed', 0)})"
-                        )
+                    tool_labels.append('全局Agent')
                 else:
-                    _t = time.time()
-                    send_reply(user_id, sender_name, username, merged_message, reply, voice_reply=voice_reply)
-                    send_elapsed += time.time() - _t
-                    timing_reply_sent = True
+                    if image_markers or _voice_marker:
+                        if image_markers:
+                            logger.info(f"AI 回复含 {len(image_markers)} 个画图标记，已从文本中移除: {image_markers}")
+                        # 先更新已存储的 assistant 上下文，确保后续历史不含标记
+                        _replace_last_assistant_context(user_id, clean_reply)
+                    if image_markers:
+                        if clean_reply:
+                            _t = time.time()
+                            send_reply(user_id, sender_name, username, merged_message, clean_reply, voice_reply=voice_reply)
+                            send_elapsed += time.time() - _t
+                            timing_reply_sent = True
+                        _auto_img_t0 = time.time()
+                        try:
+                            img_stats = _handle_auto_image_markers(
+                                user_id, sender_name, username, merged_message, clean_reply, image_markers
+                            )
+                        except Exception as auto_img_err:
+                            logger.error(f"自动配图处理异常 (用户 {user_id}): {auto_img_err}", exc_info=True)
+                            img_stats = {
+                                'elapsed': time.time() - _auto_img_t0,
+                                'sent': 0,
+                                'failed': len(image_markers),
+                                'caption_sent': False,
+                                'reply_sent': False,
+                            }
+                            try:
+                                _workspace_send_text(
+                                    user_id, sender_name, username, merged_message,
+                                    f"配图生成失败：{_workspace_safe_text(str(auto_img_err)[:160])}", True,
+                                )
+                                img_stats['reply_sent'] = True
+                            except Exception:
+                                pass
+                        image_elapsed += float(img_stats.get('elapsed') or (time.time() - _auto_img_t0))
+                        if img_stats.get('reply_sent'):
+                            timing_reply_sent = True
+                        if img_stats.get('sent') or img_stats.get('failed'):
+                            tool_labels.append(
+                                f"配图(成{img_stats.get('sent', 0)}/败{img_stats.get('failed', 0)})"
+                            )
+                    else:
+                        _t = time.time()
+                        send_reply(user_id, sender_name, username, merged_message, reply, voice_reply=voice_reply)
+                        send_elapsed += time.time() - _t
+                        timing_reply_sent = True
             else:
-                # 记忆片段本就不发送；若同时带画图/语音标记，也先移除，避免污染后续上下文
+                # 记忆片段本就不发送；若同时带画图/语音/全局标记，也先移除，避免污染后续上下文（不执行）
                 try:
                     mem_clean, mem_markers = imagegen.split_image_markers(reply)
                     mem_clean, mem_voice = voice_api.split_voice_marker(mem_clean)
-                    if mem_markers or mem_voice:
+                    mem_clean, mem_global = wechat_agent.split_global_marker(mem_clean)
+                    if mem_markers or mem_voice or mem_global:
                         _replace_last_assistant_context(user_id, mem_clean)
                     if mem_markers:
                         logger.info(f"记忆片段回复含 {len(mem_markers)} 个画图标记，已移除且不生成图片。")
+                    if mem_global:
+                        logger.info(f"记忆片段回复含全局 Agent 标记，已移除且不执行: {mem_global[:80]}")
                 except Exception as mem_img_err:
                     logger.debug(f"记忆片段回复画图标记清理失败: {mem_img_err}")
                 logger.info(f"回复包含记忆片段标记，已屏蔽发送给用户 {user_id}。")

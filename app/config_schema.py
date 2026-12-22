@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from app.deepseek import DEFAULT_MODELS, FLASH_MODEL, OFFICIAL_BASE_URL, PRO_MODEL
+from app.deepseek import FLASH_MODEL, OFFICIAL_BASE_URL, PRO_MODEL
+from app.model_providers import PROVIDERS
 
 
 @dataclass(frozen=True)
@@ -34,22 +35,10 @@ class FieldGroup:
 
 
 # --- Model presets ---------------------------------------------------------
+# 服务商预设（DeepSeek / OpenAI / Kimi / 智谱 / 通义 / 本地 Ollama … + 自定义 API）
+# 定义在 app/model_providers.py；这里 re-export 供设置页面与测试使用。
 # The desktop settings page turns the base-url field into a provider picker
 # while the model field stays editable so users can type any model id.
-PROVIDERS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "deepseek",
-        "label": "DeepSeek 官方（推荐）",
-        "base_url": OFFICIAL_BASE_URL,
-        "models": list(DEFAULT_MODELS),
-    },
-    {
-        "id": "custom",
-        "label": "自定义 API（高级）",
-        "base_url": "",
-        "models": [],
-    },
-)
 
 GROUP_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
     "chat": (FLASH_MODEL, PRO_MODEL),
@@ -192,6 +181,8 @@ DEFAULTS: dict[str, Any] = {
     "ENABLE_VOICE_CALL_ANSWER": True,
     "VOICE_CALL_GREETING": "喂？知夏在呢，怎么啦～",
     "VOICE_CALL_MAX_SECONDS": 300,
+    # 设置模式（4.10.0）：小白 / 普通 / 专家 —— 设置页顶部切换，决定显示哪些设置
+    "SETTINGS_MODE": "普通",
     "CONFIG_SCHEMA_VERSION": 3,
 }
 
@@ -408,6 +399,7 @@ GROUPS: tuple[FieldGroup, ...] = (
             Field("ENABLE_SCHEDULED_RESTART", "启用定时重启", "bool", True, group="system"),
             Field("RESTART_INTERVAL_HOURS", "运行时长阈值（小时）", "float", 2.0, group="system", min=0.1, max=72, step=0.5),
             Field("RESTART_INACTIVITY_MINUTES", "不活跃阈值（分钟）", "int", 15, group="system", min=1, max=1440),
+            Field("SETTINGS_MODE", "设置模式", "select", "普通", group="system", options=("小白", "普通", "专家"), hint="设置页顶部「设置模式」切换条：小白=只显示常用开关；普通=全部常规设置；专家=含技术参数并自动展开高级选项"),
         ),
     ),
     FieldGroup(

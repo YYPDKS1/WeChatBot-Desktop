@@ -56,7 +56,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import ai, config_store, data_ops, imagegen, paths, startup, store, workspaces
+from app import ai, config_store, data_ops, imagegen, model_providers, paths, settings_modes, startup, store, workspaces
+# 4.10.0：声音模块预设选项（音色风格预设，设置页一键套用）
+from app.voice import VOICE_PRESETS
 
 try:  # 4.7.0 自动检测更新后端（Lead 并行实现；缺失时回退读取 update_state.json）
     from app import updater as update_api
@@ -65,14 +67,14 @@ except Exception:  # pragma: no cover - updater.py may not exist during parallel
 
 from app.config_schema import (
     DEFAULTS,
+    FIELD_MAP,
     FIELDS,
     GROUP_MAP,
     GROUP_MODEL_CHOICES,
-    PROVIDERS,
     Field,
 )
 from app.config_store import ConfigError
-from app.deepseek import FLASH_MODEL, is_deepseek_base, uses_deepseek_features
+from app.deepseek import FLASH_MODEL, uses_deepseek_features
 from app.wechat_env import detect_wechat
 from ui.dialogs import alert, confirm, error, info
 from ui.icons import IconLabel
@@ -171,7 +173,8 @@ SECTION_ALIASES: dict[str, str] = {
 }
 
 # 模型卡片元数据：每个组里哪些字段是地址 / Key / 模型 / 温度 / Token，以及启用开关。
-# 所有卡片都使用 DeepSeek 官方接口；只有对话模型的 Key 是必填的，其余卡片留空即可共用。
+# 4.10.0：默认仍推荐 DeepSeek 官方，但每张卡片都可以通过「服务商」切换到任意 OpenAI 兼容接口；
+# 只有对话模型的 Key 是必填的（本地部署的 Ollama 等可留空），其余卡片留空时共用对话模型的 Key。
 MODEL_CARD_META: dict[str, dict[str, Any]] = {
     "chat": {
         "icon": "message-circle",
@@ -183,8 +186,8 @@ MODEL_CARD_META: dict[str, dict[str, Any]] = {
         "model": "MODEL",
         "temp": "TEMPERATURE",
         "tokens": "MAX_TOKEN",
-        "model_hint": "deepseek-flash 支持图像理解与联网工具；deepseek-v4-pro 仅支持文字",
-        "info_note": "填写一次 DeepSeek API Key 即可：辅助、视觉、联网与论坛卡片留空 Key 时都会共用这里的配置与 Key。",
+        "model_hint": "DeepSeek 官方推荐 deepseek-flash（支持图像理解与联网工具）；其他服务商可点「获取模型列表」或直接输入模型名",
+        "info_note": "填写一次 API Key 即可：辅助、视觉、联网与论坛卡片留空 Key 时都会共用这里的配置与 Key（不同服务商请在各卡片单独填写 Key）。",
         "off_note": "",
     },
     "assistant": {
@@ -198,7 +201,8 @@ MODEL_CARD_META: dict[str, dict[str, Any]] = {
         "model": "ASSISTANT_MODEL",
         "temp": "ASSISTANT_TEMPERATURE",
         "tokens": "ASSISTANT_MAX_TOKEN",
-        "base_hint": "默认使用 DeepSeek 官方地址；仅在使用代理或自定义网关时才需要修改",
+        "base_hint": "选择「服务商」预设会自动填好 API 地址；只有用代理 / 中转站 / 自定义网关时才需要手动修改"
+        ,
         "model_hint": "辅助任务建议 deepseek-flash；deepseek-v4-pro 仅支持文字",
         "info_note": "API Key 留空时自动共用对话模型的 DeepSeek Key；辅助任务建议使用 deepseek-flash。",
         "off_note": "辅助模型未启用：表情情绪判断、提醒解析与记忆总结等轻量任务会改用对话模型（DeepSeek）；API Key 仍可留空共用。",
@@ -215,7 +219,8 @@ MODEL_CARD_META: dict[str, dict[str, Any]] = {
         "model": "MOONSHOT_MODEL",
         "temp": "MOONSHOT_TEMPERATURE",
         "tokens": None,
-        "base_hint": "默认使用 DeepSeek 官方地址；仅在使用代理或自定义网关时才需要修改",
+        "base_hint": "选择「服务商」预设会自动填好 API 地址；只有用代理 / 中转站 / 自定义网关时才需要手动修改"
+        ,
         "info_note": "图像理解由 deepseek-flash 完成，无需第三方视觉模型；API Key 留空时自动共用对话模型的 DeepSeek Key。",
         "off_note": "图片识别与动画表情识别均已关闭：不会调用 DeepSeek 视觉模型；API Key 仍可留空共用对话模型的 DeepSeek Key。",
     },
@@ -230,7 +235,8 @@ MODEL_CARD_META: dict[str, dict[str, Any]] = {
         "model": "ONLINE_MODEL",
         "temp": "ONLINE_API_TEMPERATURE",
         "tokens": "ONLINE_API_MAX_TOKEN",
-        "base_hint": "默认使用 DeepSeek 官方地址；仅在使用代理或自定义网关时才需要修改",
+        "base_hint": "选择「服务商」预设会自动填好 API 地址；只有用代理 / 中转站 / 自定义网关时才需要手动修改"
+        ,
         "info_note": "联网由 DeepSeek 服务端工具 deepseek_web_search 完成，无需单独的联网模型；也无需单独填写 Key，留空自动共用对话模型的 DeepSeek Key。",
         "off_note": "DeepSeek 联网搜索未启用：不会附带 deepseek_web_search 服务端工具，普通对话不受影响；API Key 仍可留空共用。",
     },
@@ -245,7 +251,8 @@ MODEL_CARD_META: dict[str, dict[str, Any]] = {
         "model": "FORUM_MODEL",
         "temp": "FORUM_TEMPERATURE",
         "tokens": "FORUM_MAX_TOKEN",
-        "base_hint": "默认使用 DeepSeek 官方地址；仅在使用代理或自定义网关时才需要修改",
+        "base_hint": "选择「服务商」预设会自动填好 API 地址；只有用代理 / 中转站 / 自定义网关时才需要手动修改"
+        ,
         "model_hint": "论坛建议 deepseek-flash；deepseek-v4-pro 仅支持文字",
         "info_note": "独立论坛模型已启用：API Key 留空时仍自动共用对话模型的 DeepSeek Key；论坛任务建议使用 deepseek-flash。",
         "off_note": "未启用独立论坛模型：角色论坛沿用对话模型的 DeepSeek 地址、Key 与模型；这里的 API Key / 模型留空也会沿用对话模型。",
@@ -676,6 +683,14 @@ class SettingsPage(QWidget):
         self._test_anim_timer.setInterval(350)
         self._test_anim_timer.timeout.connect(self._tick_test_running)
 
+        # model list auto-fetch (4.10.0): 每个模型卡片的「获取模型列表」结果与状态
+        self._fetched_models: dict[str, tuple[str, list[str]]] = {}
+        self._fetch_buttons: dict[str, AppButton] = {}
+        self._fetch_labels: dict[str, QLabel] = {}
+        self._fetch_running: set[str] = set()
+        self._fetch_threads: dict[str, Any] = {}
+        self._fetch_results: dict[str, tuple[str, str]] = {}
+
         # local ComfyUI image generation card
         self._imagegen_test_running = False
         self._imagegen_test_thread: Any = None
@@ -687,6 +702,14 @@ class SettingsPage(QWidget):
         # collapsible advanced sections
         self._advanced_toggles: dict[str, AppButton] = {}
         self._advanced_holders: dict[str, QWidget] = {}
+
+        # settings mode (4.10.0): 小白 / 普通 / 专家 —— 按模式显示/隐藏字段、卡片与面板
+        self._settings_mode: str = settings_modes.normalize_mode(self._build_values.get("SETTINGS_MODE", "普通"))
+        self._mode_buttons: dict[str, AppButton] = {}
+        self._field_widgets: dict[str, QWidget] = {}
+        self._model_card_widgets: dict[str, QWidget] = {}
+        self._group_card_widgets: dict[str, QWidget] = {}
+        self._extra_mode_widgets: dict[str, tuple[QWidget, str]] = {}
 
         # data / system
         self._data_busy = False
@@ -738,6 +761,9 @@ class SettingsPage(QWidget):
         self.save_btn.clicked.connect(self._on_save_clicked)
         self.header.add_action(self.save_btn)
         root.addWidget(self.header)
+
+        # ---- 4.10.0 设置模式切换条：小白模式 / 普通模式 / 专家模式
+        root.addWidget(self._build_mode_bar())
 
         # ---- bot running banner
         self.bot_note = QFrame()
@@ -798,6 +824,134 @@ class SettingsPage(QWidget):
         self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self._save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_save_clicked)
+
+    # ================================================================== settings mode (4.10.0)
+    def _build_mode_bar(self) -> QWidget:
+        """设置模式切换条：小白模式 / 普通模式 / 专家模式（绑定配置键 SETTINGS_MODE）。"""
+        bar = QFrame()
+        bar.setObjectName("sectionCard")
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(IconLabel("sliders-horizontal", "secondary", 16), 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(make_label("设置模式", "fieldLabel"), 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        for mode in settings_modes.MODES:
+            button = AppButton(mode, "ghost", icon_tone="secondary", height=30, object_name="navButton")
+            button.setCheckable(True)
+            button.setMinimumWidth(0)
+            button.setToolTip(
+                f"{settings_modes.MODE_LABELS[mode]}（{settings_modes.MODE_SHORT_HINTS[mode]}）："
+                f"{settings_modes.MODE_DESCRIPTIONS[mode]}"
+            )
+            button.clicked.connect(lambda _=False, m=mode: self._on_mode_clicked(m))
+            self._mode_group.addButton(button)
+            self._mode_buttons[mode] = button
+            row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.mode_desc_label = make_label("", "hint", wrap=True)
+        row.addWidget(self.mode_desc_label, 1)
+        outer.addLayout(row)
+
+        self.mode_save_hint = make_label(
+            "切换模式只改变显示哪些设置，不会改动已有配置；点击右上角「保存设置」后记住此模式（随时可以切换回来）。",
+            "hint",
+            wrap=True,
+        )
+        outer.addWidget(self.mode_save_hint)
+
+        field = FIELD_MAP.get("SETTINGS_MODE")
+        if field is not None:
+            self._new_binding(
+                field,
+                lambda: self._settings_mode,
+                lambda value: self._apply_settings_mode(value),
+                bar,
+                "system",
+            )
+        return bar
+
+    def _on_mode_clicked(self, mode: str) -> None:
+        target = settings_modes.normalize_mode(mode)
+        if target == self._settings_mode:
+            # 重复点击当前模式时只同步按钮状态，不改动任何控件
+            for name, button in self._mode_buttons.items():
+                button.blockSignals(True)
+                button.setChecked(name == target)
+                button.blockSignals(False)
+            return
+        self._apply_settings_mode(target)
+        self._on_edited()
+
+    def _register_extra_mode_widget(self, name: str, widget: QWidget, min_mode: str | None = None) -> QWidget:
+        """登记一个按设置模式显示/隐藏的面板或卡片（tier 缺省取 settings_modes.EXTRA_WIDGET_MIN_MODE）。"""
+        tier = min_mode or settings_modes.EXTRA_WIDGET_MIN_MODE.get(name, "普通")
+        self._extra_mode_widgets[name] = (widget, tier)
+        return widget
+
+    def _apply_settings_mode(self, mode: Any = None) -> None:
+        """按设置模式显示/隐藏字段、模型卡片、分组卡片与面板，并更新切换条与说明。"""
+        target = settings_modes.normalize_mode(self._settings_mode if mode is None else mode)
+        self._settings_mode = target
+        # 1) 字段控件（_wrap_form / _bool_row 构建的 FormField / ToggleRow）
+        for key, widget in list(self._field_widgets.items()):
+            try:
+                widget.setVisible(bool(settings_modes.field_visible(key, target)))
+            except Exception:
+                pass
+        # 2) 模型卡片 / 普通分组卡片
+        for group_id, widget in list(self._model_card_widgets.items()):
+            try:
+                widget.setVisible(bool(settings_modes.model_card_visible(group_id, target)))
+            except Exception:
+                pass
+        for group_id, widget in list(self._group_card_widgets.items()):
+            try:
+                widget.setVisible(bool(settings_modes.group_card_visible(group_id, target)))
+            except Exception:
+                pass
+        # 3) 其他面板 / 卡片（生图卡片、自定义音色面板、备份恢复、恢复默认设置等）
+        for name, (widget, tier) in list(self._extra_mode_widgets.items()):
+            try:
+                widget.setVisible(bool(settings_modes.mode_at_least(target, tier)))
+            except Exception:
+                pass
+        # 4) 专家模式自动展开所有「高级选项」（目前没有 advanced 字段时无影响）
+        if settings_modes.shows_advanced(target):
+            for toggle in self._advanced_toggles.values():
+                try:
+                    if not toggle.isChecked():
+                        toggle.setChecked(True)
+                except Exception:
+                    pass
+        # 5) 切换条按钮与说明
+        for name, button in self._mode_buttons.items():
+            try:
+                button.blockSignals(True)
+                button.setChecked(name == target)
+                button.blockSignals(False)
+                repolish(button)
+            except Exception:
+                pass
+        if hasattr(self, "mode_desc_label"):
+            self.mode_desc_label.setText(str(settings_modes.MODE_DESCRIPTIONS.get(target, "")))
+
+    def _apply_field_value(self, key: str, value: Any) -> bool:
+        """直接通过绑定 setter 写入字段控件（音色预设一键套用等场景）。"""
+        binding = self._bindings.get(str(key or ""))
+        if binding is None:
+            return False
+        try:
+            binding.setter(value)
+            return True
+        except Exception:
+            return False
 
     def _build_subnav(self) -> QWidget:
         side = QWidget()
@@ -1073,6 +1227,8 @@ class SettingsPage(QWidget):
     ) -> FormField:
         hint_text = field.hint if hint is None else hint
         form = FormField(field.label, control, hint_text)
+        # 设置模式（4.10.0）：登记字段控件，切换小白/普通/专家时按层级显示或隐藏
+        self._field_widgets[field.key] = form
 
         def clear_err(f: FormField = form, text: str = hint_text) -> None:
             f.hint_label.setText(text)
@@ -1107,6 +1263,7 @@ class SettingsPage(QWidget):
         row.setChecked(bool(self._build_values.get(field.key, field.default)))
         self._new_binding(field, row.isChecked, lambda v, r=row: r.setChecked(bool(v)), row.switch, category)
         row.changed.connect(self._on_edited)
+        self._field_widgets[field.key] = row  # 设置模式（4.10.0）：按层级显示/隐藏
         return row
 
     def _make_field(self, field: Field, category: str) -> QWidget:
@@ -1116,58 +1273,68 @@ class SettingsPage(QWidget):
 
     # ================================================================== model cards
     def _detect_provider(self, base_url: Any) -> str:
-        """识别服务商预设：任何 api.deepseek.com 地址都识别为 DeepSeek 官方，其余为自定义。"""
-        text = str(base_url or "").strip()
-        if not text:
-            return "custom"
-        if is_deepseek_base(text):
-            return "deepseek"
-        for preset in PROVIDERS:
-            preset_url = str(preset.get("base_url") or "").strip().rstrip("/").lower()
-            if preset_url and preset_url == text.rstrip("/").lower():
-                return str(preset.get("id", "custom"))
-        return "custom"
+        """识别服务商预设（见 app/model_providers.py）：任何 *.deepseek.com 都算 DeepSeek 官方，
+        其余按预设的 API 地址匹配，都不匹配则为自定义。"""
+        return model_providers.detect_provider(base_url)
+
+    def _fetched_models_for(self, group_id: str) -> list[str]:
+        """该卡片最近一次「获取模型列表」的结果（仅当 API 地址未变时有效）。"""
+        entry = self._fetched_models.get(group_id)
+        if not entry:
+            return []
+        base_edit = self._base_edits.get(group_id)
+        if base_edit is not None and model_providers.normalize_base_url(base_edit.text()) != entry[0]:
+            return []
+        return list(entry[1])
 
     def _model_choices_for(self, group_id: str, provider_id: str) -> list[str]:
         """返回某张卡片的模型候选。
 
-        视觉 / 联网卡片在 schema 里只允许 deepseek-flash，因此即使 DeepSeek 预设
-        同时提供 deepseek-v4-pro，也不会出现在这两张卡片的候选里。
+        * DeepSeek 官方按 schema 允许的模型给（视觉 / 联网卡片只允许 deepseek-flash）；
+        * 其他服务商：先放「获取模型列表」拉到的模型，再放预设候选；都没有时返回空列表
+          （下拉框仍可编辑，用户直接手输模型名，或点「获取模型列表」自动读取）。
         """
         group_choices = [str(m) for m in GROUP_MODEL_CHOICES.get(group_id, ())]
         choices: list[str] = []
-        preset = next((p for p in PROVIDERS if str(p.get("id")) == provider_id), None)
-        if preset:
-            for model in preset.get("models") or ():
-                text = str(model)
-                if group_choices and text not in group_choices:
-                    continue
-                choices.append(text)
-        for model in group_choices:
-            if model not in choices:
-                choices.append(model)
-        seen: set[str] = set()
-        result: list[str] = []
-        for model in choices:
-            if model and model not in seen:
-                seen.add(model)
-                result.append(model)
-        return result
+        if provider_id == "deepseek":
+            # DeepSeek 官方：只给该卡片 schema 允许的模型（视觉 / 联网只允许 deepseek-flash）
+            for model in group_choices:
+                if model not in choices:
+                    choices.append(model)
+            for model in model_providers.provider_models("deepseek"):
+                if model in group_choices and model not in choices:
+                    choices.append(model)
+        else:
+            for model in self._fetched_models_for(group_id):
+                if model not in choices:
+                    choices.append(model)
+            for model in model_providers.provider_models(provider_id):
+                if model not in choices:
+                    choices.append(model)
+        return choices
 
     def _allowed_group_models(self, group_id: str) -> list[str]:
         return [str(m) for m in GROUP_MODEL_CHOICES.get(group_id, ())]
 
     def _resolve_model_for_provider(self, group_id: str, provider_id: str, current_model: str) -> str:
-        """选择 DeepSeek 官方预设时，把视觉/联网卡片的非 flash 模型纠正为 deepseek-flash。"""
+        """切换服务商时给出合理的默认模型。
+
+        * 自定义 API：保留当前模型名（由用户输入或从获取到的列表里选）；
+        * DeepSeek 官方：当前模型在候选里就保留；否则回退为首个候选（视觉 / 联网即 deepseek-flash）；
+        * 其他服务商：当前模型不在新服务商候选里就选新候选的第一项（如切到 OpenAI 选 gpt-4o）。
+        """
         current = (current_model or "").strip()
-        if provider_id != "deepseek":
+        if provider_id == "custom":
             return current
-        allowed = self._allowed_group_models(group_id)
-        if not allowed:
+        choices = self._model_choices_for(group_id, provider_id)
+        if current and current in choices:
             return current
-        if group_id in ("vision", "online") and current not in allowed:
-            return allowed[0] or FLASH_MODEL
-        return current
+        if choices:
+            return choices[0]
+        if provider_id == "deepseek":
+            return current or FLASH_MODEL
+        # 本地部署等预设暂无候选模型：清空模型名，提示用户点「获取模型列表」或手动输入
+        return ""
 
     def _populate_model_combo(self, group_id: str, provider_id: str, current_text: str) -> None:
         combo = self._model_combos.get(group_id)
@@ -1206,6 +1373,7 @@ class SettingsPage(QWidget):
             current_model = model_combo.currentText().strip()
             self._populate_model_combo(group_id, provider_id, current_model)
             self._sync_model_enabled(group_id)
+            self._refresh_fetch_button(group_id)
 
     def _sync_model_enabled(self, group_id: str) -> None:
         card = self._model_cards.get(group_id)
@@ -1272,10 +1440,11 @@ class SettingsPage(QWidget):
                 test_btn.setText("测试连接")
                 test_btn.set_theme_icon("zap", "secondary", 14)
                 test_btn.setToolTip(
-                    "测试前会自动保存当前设置（视觉会发送测试图片、联网会调用 deepseek_web_search）"
+                    "测试前会自动保存当前设置（视觉会发送测试图片；联网在 DeepSeek 官方下会调用 deepseek_web_search）"
                     if enabled
                     else "请先启用该模型，再测试连接"
                 )
+        self._refresh_fetch_button(group_id)
 
     def _handle_enable_toggled(self, group_id: str) -> None:
         if self._loading or self._syncing_enable:
@@ -1310,7 +1479,7 @@ class SettingsPage(QWidget):
         if combo is None or base_edit is None or model_combo is None:
             return
         provider_id = str(combo.currentData() or "custom")
-        preset = next((p for p in PROVIDERS if str(p.get("id")) == provider_id), None)
+        preset = model_providers.provider_by_id(provider_id)
         preset_url = str(preset.get("base_url") or "").strip() if preset else ""
         if preset_url and base_edit.text().strip() != preset_url:
             base_edit.blockSignals(True)
@@ -1320,6 +1489,10 @@ class SettingsPage(QWidget):
                 base_edit.blockSignals(False)
         current_model = self._resolve_model_for_provider(group_id, provider_id, model_combo.currentText().strip())
         self._populate_model_combo(group_id, provider_id, current_model)
+        # 换了服务商：之前的「获取模型列表」结果作废，提示改为该服务商自己的说明（本地部署等）
+        self._fetched_models.pop(group_id, None)
+        self._set_fetch_status(group_id, "idle", str((preset or {}).get("note") or ""))
+        self._refresh_fetch_button(group_id)
         self._on_edited()
 
     def _on_base_url_edited(self, group_id: str) -> None:
@@ -1341,6 +1514,12 @@ class SettingsPage(QWidget):
                     combo.blockSignals(False)
                 current_model = self._resolve_model_for_provider(group_id, provider_id, model_combo.currentText().strip())
                 self._populate_model_combo(group_id, provider_id, current_model)
+        # API 地址变了，之前获取到的模型列表不再对应当前地址
+        entry = self._fetched_models.get(group_id)
+        if entry and entry[0] != model_providers.normalize_base_url(base_edit.text()):
+            self._fetched_models.pop(group_id, None)
+            self._set_fetch_status(group_id, "idle", "")
+        self._refresh_fetch_button(group_id)
         self._on_edited()
 
     def _build_model_card(self, group_id: str) -> QFrame:
@@ -1354,6 +1533,7 @@ class SettingsPage(QWidget):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(11)
+        self._model_card_widgets[group_id] = card  # 设置模式（4.10.0）：小白模式只显示对话模型卡片
 
         # ---------------- header
         header = QHBoxLayout()
@@ -1422,18 +1602,50 @@ class SettingsPage(QWidget):
         build_key = "" if self._build_values.get(key_field.key) is None else str(self._build_values.get(key_field.key, ""))
         preset_id = self._detect_provider(build_base)
 
-        # 服务商预设
+        # 服务商预设（4.10.0：DeepSeek / OpenAI / Kimi / 智谱 / 通义 / 本地 Ollama … + 自定义 API）
         preset_combo = QComboBox()
         preset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        for preset in PROVIDERS:
+        preset_combo.setMaxVisibleItems(18)
+        for preset in model_providers.PROVIDERS:
             preset_combo.addItem(str(preset.get("label", preset.get("id", ""))), str(preset.get("id", "")))
         preset_index = preset_combo.findData(preset_id)
         if preset_index >= 0:
             preset_combo.setCurrentIndex(preset_index)
-        preset_combo.setToolTip("默认 DeepSeek 官方；仅在使用代理或自定义网关时选择「自定义 API（高级）」；切换预设不会覆盖已填写的 Key 与自定义模型")
+        preset_combo.setToolTip(
+            "选择服务商预设会自动填好 API 地址并给出候选模型；也支持任何 OpenAI 兼容接口（代理、中转站或本地服务，选「自定义 API（高级）」）。"
+            "切换服务商不会覆盖已填写的 Key。"
+        )
         preset_form = FormField("服务商", preset_combo, "")
         self._provider_combos[group_id] = preset_combo
         preset_combo.currentIndexChanged.connect(lambda _index, g=group_id: self._on_preset_changed(g))
+
+        # 自动获取模型列表（4.10.0）：请求服务商的 GET /models，把结果填入「模型」下拉框
+        fetch_btn = AppButton("获取模型列表", "ghost", icon_name="refresh-cw", icon_tone="secondary", icon_size=14, height=30)
+        fetch_btn.setToolTip("用当前填写的 API 地址与 API Key 请求服务商的 /models，自动把可用模型填入「模型」下拉框")
+        fetch_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        fetch_btn.clicked.connect(lambda _=False, g=group_id: self._on_fetch_models_clicked(g))
+        fetch_row = QWidget()
+        fetch_row_layout = QHBoxLayout(fetch_row)
+        fetch_row_layout.setContentsMargins(0, 0, 0, 0)
+        fetch_row_layout.setSpacing(8)
+        fetch_row_layout.addWidget(fetch_btn, 0, Qt.AlignmentFlag.AlignTop)
+        fetch_icon = IconLabel("circle-dot", "tertiary", 14)
+        fetch_icon.setVisible(False)
+        fetch_label = make_label("", "hint", wrap=True, selectable=True)
+        fetch_label.setVisible(False)
+        fetch_row_layout.addWidget(fetch_icon, 0, Qt.AlignmentFlag.AlignTop)
+        fetch_row_layout.addWidget(fetch_label, 1, Qt.AlignmentFlag.AlignTop)
+        self._fetch_buttons[group_id] = fetch_btn
+        self._fetch_labels[group_id] = fetch_label
+
+        preset_wrap = QWidget()
+        preset_wrap_layout = QVBoxLayout(preset_wrap)
+        preset_wrap_layout.setContentsMargins(0, 0, 0, 0)
+        preset_wrap_layout.setSpacing(6)
+        preset_wrap_layout.addWidget(preset_form)
+        preset_wrap_layout.addWidget(fetch_row)
+        # 「服务商」下拉 + 「获取模型列表」：普通 / 专家模式显示（小白模式只保留对话模型的 Key 与模型）
+        self._register_extra_mode_widget(f"model_preset:{group_id}", preset_wrap, "普通")
 
         # 模型（可编辑下拉框）
         model_combo = QComboBox()
@@ -1495,7 +1707,7 @@ class SettingsPage(QWidget):
         top_grid.setContentsMargins(0, 0, 0, 0)
         top_grid.setHorizontalSpacing(14)
         top_grid.setVerticalSpacing(10)
-        top_grid.addWidget(preset_form, 0, 0, Qt.AlignmentFlag.AlignTop)
+        top_grid.addWidget(preset_wrap, 0, 0, Qt.AlignmentFlag.AlignTop)
         top_grid.addWidget(model_form, 0, 1, Qt.AlignmentFlag.AlignTop)
         top_grid.setColumnStretch(0, 1)
         top_grid.setColumnStretch(1, 1)
@@ -1608,6 +1820,10 @@ class SettingsPage(QWidget):
             "test_icon": test_icon,
             "test_label": test_label,
             "test_btn": test_btn,
+            "fetch_btn": fetch_btn,
+            "fetch_icon": fetch_icon,
+            "fetch_label": fetch_label,
+            "fetch_row": fetch_row,
             "enable_switch": enable_switch,
             "enabled": True,
         }
@@ -1934,6 +2150,117 @@ class SettingsPage(QWidget):
         repolish(label)
         frame.setVisible(True)
 
+    # ---------------- 自动获取模型列表（4.10.0）
+    def _set_fetch_status(self, group_id: str, state: str, message: str) -> None:
+        """更新某张模型卡片「获取模型列表」的状态文字（idle / running / ok / error）。"""
+        text = str(message or "")
+        self._fetch_results[group_id] = (state, text)
+        card = self._model_cards.get(group_id)
+        icon = card.get("fetch_icon") if card is not None else None
+        icon_name, tone = {
+            "running": ("loader-circle", "secondary"),
+            "ok": ("circle-check", "success"),
+            "error": ("circle-alert", "danger"),
+        }.get(state, ("circle-dot", "tertiary"))
+        if icon is not None:
+            icon.set_icon(icon_name, tone)
+            icon.setVisible(bool(text))
+        label = self._fetch_labels.get(group_id)
+        if label is not None:
+            label.setText(text)
+            label.setObjectName("errorText" if state == "error" else "hint")
+            repolish(label)
+            label.setVisible(bool(text))
+
+    def _refresh_fetch_button(self, group_id: str) -> None:
+        card = self._model_cards.get(group_id)
+        if card is None:
+            return
+        button = card.get("fetch_btn")
+        if button is None:
+            return
+        running = group_id in self._fetch_running
+        enabled = bool(card.get("enabled", True))
+        button.setText("获取中…" if running else "获取模型列表")
+        button.set_theme_icon("loader-circle" if running else "refresh-cw", "secondary", 14)
+        button.setEnabled(enabled and not running)
+        if running:
+            button.setToolTip("正在请求服务商的 /models 接口…")
+        else:
+            button.setToolTip(
+                "用当前填写的 API 地址与 API Key 请求服务商的 /models，自动把可用模型填入「模型」下拉框"
+                if enabled
+                else "请先启用该模型，再获取模型列表"
+            )
+
+    def _on_fetch_models_clicked(self, group_id: str) -> None:
+        if group_id in self._fetch_running:
+            return
+        card = self._model_cards.get(group_id)
+        if card is None or not card.get("enabled", True):
+            return
+        base = self._effective_base(group_id)
+        if not base:
+            self._set_fetch_status(group_id, "error", "请先填写 API 地址（或选择服务商），再获取模型列表。")
+            return
+        key = self._effective_key(group_id)
+        if not key and not model_providers.is_key_optional_base(base):
+            self._set_fetch_status(group_id, "error", "请先填写 API Key，再获取模型列表（本地部署的 Ollama / LM Studio 等可留空）。")
+            return
+        self._fetch_running.add(group_id)
+        self._set_fetch_status(group_id, "running", "正在获取模型列表，请稍候（最长约 20 秒）…")
+        button = self._fetch_buttons.get(group_id)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("获取中…")
+            button.set_theme_icon("loader-circle", "secondary", 14)
+            button.setToolTip("正在请求服务商的 /models 接口…")
+
+        def done(models: Any, g: str = group_id, b: str = base) -> None:
+            self._finish_fetch_models(g, b, models)
+
+        def failed(message: str, g: str = group_id) -> None:
+            self._fetch_running.discard(g)
+            self._fetch_threads.pop(g, None)
+            self._set_fetch_status(g, "error", str(message or "获取模型列表失败，请检查 API 地址与 API Key。"))
+            self._refresh_fetch_button(g)
+
+        try:
+            thread = run_task(self, lambda b=base, k=key: model_providers.fetch_models(b, k), done, failed)
+            self._fetch_threads[group_id] = thread
+        except Exception as exc:
+            self._fetch_running.discard(group_id)
+            self._set_fetch_status(group_id, "error", f"无法开始获取模型列表：{exc}")
+            self._refresh_fetch_button(group_id)
+
+    def _finish_fetch_models(self, group_id: str, base: str, models: Any) -> None:
+        """获取成功：缓存列表、刷新「模型」下拉框并提示数量。"""
+        self._fetch_running.discard(group_id)
+        self._fetch_threads.pop(group_id, None)
+        self._refresh_fetch_button(group_id)
+        ids: list[str] = []
+        for model in models or []:
+            text = str(model or "").strip()
+            if text and text not in ids:
+                ids.append(text)
+        if not ids:
+            self._fetched_models.pop(group_id, None)
+            self._set_fetch_status(group_id, "error", "服务商返回了空的模型列表，请手动填写模型名称。")
+            return
+        norm = model_providers.normalize_base_url(base)
+        self._fetched_models[group_id] = (norm, ids)
+        provider_id = self._detect_provider(base)
+        model_combo = self._model_combos.get(group_id)
+        current = model_combo.currentText().strip() if model_combo is not None else ""
+        if provider_id == "deepseek":
+            # DeepSeek 官方：模型仍以卡片允许的 deepseek 模型为准（视觉 / 联网必须 deepseek-flash）
+            target = current or FLASH_MODEL
+        else:
+            target = current if current in ids else ids[0]
+        self._populate_model_combo(group_id, provider_id, target)
+        self._set_fetch_status(group_id, "ok", f"已获取 {len(ids)} 个模型，已填入「模型」下拉框，可展开选择或直接输入。")
+        self._on_edited()
+
     # ---------------- connection test
     def _on_test_clicked(self, group_id: str) -> None:
         if group_id in self._test_running:
@@ -1946,8 +2273,9 @@ class SettingsPage(QWidget):
             if not self._save(silent=True):
                 self._set_test_result(group_id, "error", "请先修正上面的设置，再测试连接。")
                 return
-        # 记录测试开始时是否缺少有效 Key：失败时换成明确要求填写 DeepSeek API Key 的中文提示。
-        self._test_missing_key[group_id] = not bool(self._effective_key(group_id))
+        # 记录测试开始时是否缺少有效 Key：失败时换成明确要求填写 API Key 的中文提示（本地部署服务商允许留空）。
+        base = self._effective_base(group_id)
+        self._test_missing_key[group_id] = (not bool(self._effective_key(group_id))) and not model_providers.is_key_optional_base(base)
         self._test_running.add(group_id)
         self._test_dots = 0
         self._set_test_result(group_id, "running", "正在测试连接，请稍候（最长约 30 秒）")
@@ -2034,7 +2362,8 @@ class SettingsPage(QWidget):
         model = self._effective_model(group_id)
         if not base or uses_deepseek_features(base, model):
             return "还没有填写 DeepSeek API Key：请先在「对话模型（DeepSeek）」卡片填写 DeepSeek API Key，其他卡片留空会自动共用。"
-        return "还没有填写 API Key：请先在对应卡片填写 API Key；留空时会自动共用对话模型的 DeepSeek Key。"
+        provider = model_providers.provider_label_for_base(base)
+        return f"还没有填写「{provider}」的 API Key：请在对应卡片填写 API Key（留空时会尝试共用对话模型的 Key，不同服务商请单独填写）。"
 
     def _tick_test_running(self) -> None:
         """连接测试进行中时给结果文字加一个简单的点号动画（无需额外图片资源）。"""
@@ -2065,7 +2394,7 @@ class SettingsPage(QWidget):
             button.setToolTip("正在向模型发送测试请求…")
         else:
             button.setToolTip(
-                "测试前会自动保存当前设置（视觉会发送测试图片、联网会调用 deepseek_web_search）"
+                "测试前会自动保存当前设置（视觉会发送测试图片；联网在 DeepSeek 官方下会调用 deepseek_web_search）"
                 if enabled
                 else "请先启用该模型，再测试连接"
             )
@@ -2092,15 +2421,16 @@ class SettingsPage(QWidget):
         layout.addWidget(
             self._intro_strip(
                 "sparkles",
-                "所有功能均由 DeepSeek 官方 API 实现；只需填写对话模型的 DeepSeek API Key，其他卡片留空即可共用（也可单独填写 Key / 地址 / 模型覆盖）。\n\n"
-                "「服务商」默认 DeepSeek 官方（https://api.deepseek.com），仅在使用代理或自定义网关时才选择「自定义 API（高级）」。"
-                "点击「测试连接」会先自动保存当前修改，再向模型发送极短的真实请求：视觉卡片会发送一张测试图片，联网卡片会调用 deepseek_web_search 服务端工具；测试不会发送到微信。",
+                "支持 DeepSeek 官方与所有 OpenAI 兼容服务商：OpenAI、月之暗面 Kimi、智谱 GLM、阿里云通义千问、硅基流动、OpenRouter、火山方舟（豆包）、百度千帆、腾讯混元、MiniMax、StepFun、Groq、Together、Fireworks、xAI、Google Gemini，以及本机部署的 Ollama / LM Studio / vLLM（本地无需 API Key）；其他任何接口选「自定义 API（高级）」即可。\n\n"
+                "在「服务商」里选择预设会自动填好 API 地址与候选模型；点「获取模型列表」会用当前填写的地址与 Key 请求服务商的 /models，把可用模型自动填入「模型」下拉框；点「测试连接」会先自动保存当前修改，再向模型发送极短的真实请求（视觉卡片会发送一张测试图片，联网卡片在 DeepSeek 官方下会调用 deepseek_web_search 服务端工具；测试不会发送到微信）。\n\n"
+                "只需填写对话模型的 API Key，其他卡片留空即可共用（也可单独填写 Key / 地址 / 模型覆盖；不同服务商请单独填写该服务商的 Key）。"
             )
         )
         for group_id in MODEL_ORDER:
             layout.addWidget(self._build_model_card(group_id))
         # 4.4.0：本地 ComfyUI 图像生成（追加在 DeepSeek 模型卡片之后，不改动上述卡片）
-        layout.addWidget(self._build_imagegen_card())
+        # 4.10.0：图像生成卡片属「普通」及以上模式（小白模式隐藏，保持默认即可）
+        layout.addWidget(self._register_extra_mode_widget("imagegen_card", self._build_imagegen_card()))
 
     def _build_message_page(self, layout: QVBoxLayout) -> None:
         layout.addWidget(
@@ -2135,6 +2465,7 @@ class SettingsPage(QWidget):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 16, 18, 18)
         layout.setSpacing(11)
+        self._group_card_widgets[group_id] = card  # 设置模式（4.10.0）：按模式显示/隐藏分组卡片
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -2161,12 +2492,18 @@ class SettingsPage(QWidget):
             planned.add("BREEZE_VOICE_ID")
             # Breeze TTS 2 运行环境检测 + 一键下载部署（4.9.3）
             layout.addWidget(self._build_breeze_setup_panel())
+        elif group_id == "system":
+            # 4.10.0：「设置模式」由设置页顶部的切换条接管，不在分组卡片里重复生成下拉框
+            planned.add("SETTINGS_MODE")
         for spec in plan.get("rows", ()):
             kind = spec[0]
             if kind == "toggle" and len(spec) >= 2 and spec[1] in fmap:
                 layout.addWidget(self._bool_row(fmap[spec[1]], category))
                 planned.add(spec[1])
             elif kind == "full" and len(spec) >= 2 and spec[1] in fmap:
+                if spec[1] == "BREEZE_VOICE_INSTRUCTION":
+                    # 4.10.0 声音模块预设选项：一键填入音色风格描述 + CFG Scale（仍可继续手改）
+                    layout.addWidget(self._build_voice_preset_row())
                 layout.addWidget(self._field_form(fmap[spec[1]], category))
                 planned.add(spec[1])
             elif kind in ("pair", "triple") and len(spec) >= 2:
@@ -2253,9 +2590,9 @@ class SettingsPage(QWidget):
         # 自动检测更新：只读状态（update_state.json；检查/下载按钮在「关于」页）
         elif group_id == "update":
             layout.addWidget(self._build_update_group_panel())
-        # 自定义音色：Breeze 音色库选择 / 试听 / 声音克隆 / 删除
+        # 自定义音色：Breeze 音色库选择 / 试听 / 声音克隆 / 删除（普通/专家模式显示；小白模式只用上方预设）
         elif group_id == "voice":
-            layout.addWidget(self._build_voice_panel())
+            layout.addWidget(self._register_extra_mode_widget("voice_panel", self._build_voice_panel()))
         return card
 
     def _navigate(self, page_id: str) -> None:
@@ -3000,6 +3337,59 @@ class SettingsPage(QWidget):
             pass
 
     # ================================================================== custom voice panel (4.9.1)
+    def _build_voice_preset_row(self) -> QWidget:
+        """4.10.0 声音模块预设选项：点一下把「音色 / 语气描述」与 CFG Scale 填成预设值（仍可手动微调）。"""
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(7)
+        head.addWidget(IconLabel("sparkles", "secondary", 14), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(make_label("音色风格预设（点一下即可套用）", "fieldLabel"), 0, Qt.AlignmentFlag.AlignVCenter)
+        self.voice_preset_status_label = make_label("", "hint")
+        head.addWidget(self.voice_preset_status_label, 1)
+        layout.addLayout(head)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        self.voice_preset_buttons: dict[str, AppButton] = {}
+        for index, preset in enumerate(VOICE_PRESETS):
+            label = str(preset.get("label") or preset.get("id") or "")
+            desc = str(preset.get("desc") or "")
+            button = AppButton(label, "ghost", height=30)
+            button.setToolTip(
+                f"{label}：{desc}\n点击套用（会填入下方「音色 / 语气描述」与 CFG Scale，可继续手动修改）"
+            )
+            button.clicked.connect(lambda _=False, p=dict(preset): self._apply_voice_preset(p))
+            grid.addWidget(button, index // 4, index % 4, Qt.AlignmentFlag.AlignLeft)
+            self.voice_preset_buttons[str(preset.get("id") or label)] = button
+        for column in range(4):
+            grid.setColumnStretch(column, 1)
+        layout.addLayout(grid)
+        return box
+
+    def _apply_voice_preset(self, preset: Any) -> None:
+        """套用一个音色风格预设：写入 BREEZE_VOICE_INSTRUCTION 与 BREEZE_CFG_SCALE 控件。"""
+        if not isinstance(preset, dict):
+            return
+        instruction = str(preset.get("instruction") or "").strip()
+        if not instruction:
+            return
+        ok = self._apply_field_value("BREEZE_VOICE_INSTRUCTION", instruction)
+        cfg_scale = preset.get("cfg_scale")
+        if cfg_scale is not None:
+            self._apply_field_value("BREEZE_CFG_SCALE", cfg_scale)
+        label = str(preset.get("label") or preset.get("id") or "预设")
+        if hasattr(self, "voice_preset_status_label"):
+            self.voice_preset_status_label.setText(f"已套用「{label}」预设（点击「保存设置」生效，可继续手动修改）")
+            repolish(self.voice_preset_status_label)
+        if ok:
+            self._on_edited()
+
     def _build_voice_panel(self) -> QWidget:
         """「自定义音色」面板：选择 / 试听 / 新建（声音克隆）/ 删除 Breeze 音色库里的音色。"""
         frame = QFrame()
@@ -3737,7 +4127,8 @@ class SettingsPage(QWidget):
         layout.addWidget(card)
 
         # ---- 2. 聊天工作区（AI 文件任务的独立目录；固定位置，不占用 config 字段）
-        layout.addWidget(self._build_workspace_card())
+        # 4.10.0：普通/专家模式显示（小白模式隐藏）
+        layout.addWidget(self._register_extra_mode_widget("workspace_card", self._build_workspace_card()))
 
         # ---- 3. 备份与恢复
         card, body = self._new_card(
@@ -3784,7 +4175,8 @@ class SettingsPage(QWidget):
         self.backup_rows_layout.setContentsMargins(0, 0, 0, 0)
         self.backup_rows_layout.setSpacing(6)
         body.addWidget(self.backup_rows_host)
-        layout.addWidget(card)
+        # 4.10.0：备份与恢复卡片属「普通」及以上模式（小白模式隐藏）
+        layout.addWidget(self._register_extra_mode_widget("backup_card", card))
 
         # ---- 4. 启动、托盘与外观
         card, body = self._new_card(
@@ -3866,7 +4258,8 @@ class SettingsPage(QWidget):
         reset_row.addWidget(self.reset_btn)
         reset_row.addStretch(1)
         body.addLayout(reset_row)
-        layout.addWidget(card)
+        # 4.10.0：恢复默认设置会重置 API Key 等配置，仅在专家模式显示
+        layout.addWidget(self._register_extra_mode_widget("reset_card", card))
         self._data_buttons = [self.backup_btn, self.restore_btn, self.import_btn, self.reset_btn]
 
         # ---- footer
@@ -4551,6 +4944,8 @@ class SettingsPage(QWidget):
                     focus.setCursorPosition(0)
                 except Exception:
                     pass
+        # 4.10.0：按设置模式（小白/普通/专家）显示或隐藏字段、卡片与面板
+        self._apply_settings_mode(self._settings_mode)
         self._update_dirty()
 
     def _reload_form(self) -> None:

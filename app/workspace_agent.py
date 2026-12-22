@@ -14,6 +14,7 @@ import re
 import time
 from typing import Any, Iterable
 
+from app import model_providers
 from app import workspaces as ws_api
 from app.config_store import get_model_settings
 from app.deepseek import deepseek_extra
@@ -476,7 +477,11 @@ def run_workspace_task(
     base_url = str(settings.get("base_url") or "").strip()
     model = str(settings.get("model") or "").strip() or "deepseek-flash"
     if not api_key:
-        raise WorkspaceAgentError("还没有配置 DeepSeek API Key，请先在「设置 → 模型」中填写 DeepSeek 官方 API Key。")
+        # 4.10.0：本地部署（Ollama / LM Studio / vLLM 或 localhost 地址）允许不填 API Key
+        if model_providers.is_key_optional_base(base_url):
+            api_key = model_providers.NO_KEY_PLACEHOLDER
+        else:
+            raise WorkspaceAgentError("还没有配置 DeepSeek API Key（或其他服务商的 API Key），请先在「设置 → 模型」中填写对话模型的 API Key。")
     try:
         from openai import OpenAI
     except Exception as exc:  # pragma: no cover

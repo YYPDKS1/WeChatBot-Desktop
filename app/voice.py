@@ -42,6 +42,75 @@ DEFAULT_VOICE_INSTRUCTION = (
 DEFAULT_CALL_GREETING = "喂？知夏在呢，怎么啦～"
 CALL_ASR_RATE = 16000
 
+# 4.10.0：声音模块预设选项 —— 设置页「音色风格预设」一键套用（写入 BREEZE_VOICE_INSTRUCTION 与 BREEZE_CFG_SCALE，
+# 之后仍可继续手动微调）。用于 Breeze TTS 的 instruction（语音设计）与音色库音色的语气/风格指导。
+VOICE_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "yujie",
+        "label": "温柔御姐",
+        "desc": "成熟温柔、慵懒带笑",
+        "instruction": "成熟温柔的御姐音，声音偏低沉柔和，带一点慵懒的笑意，语速略慢，句尾自然上扬，像在耳边轻声聊天。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "tianmei",
+        "label": "清甜少女",
+        "desc": "干净清澈的少女音",
+        "instruction": "清甜明亮的少女音，声音干净清澈，语气活泼自然，带一点天真的笑意，语速轻快，口语化生活化。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "yuanqi",
+        "label": "元气活力",
+        "desc": "元气满满的活泼女声",
+        "instruction": "元气满满的年轻女声，语调明亮上扬，充满活力与热情，语速稍快，像和好朋友开心地聊天。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "zhixing",
+        "label": "知性女主播",
+        "desc": "从容温润的电台女声",
+        "instruction": "知性从容的电台女主播音色，吐字清晰，声音温润有质感，语速平稳，语气亲切大方。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "qingleng",
+        "label": "清冷疏离",
+        "desc": "清冷淡然的女声",
+        "instruction": "清冷疏离的年轻女声，音色干净偏冷，语调平静克制，语速偏慢，带一点漫不经心的感觉。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "wennan",
+        "label": "温暖男声",
+        "desc": "沉稳有磁性的男声",
+        "instruction": "温暖沉稳的年轻男声，音色低沉有磁性，语气温柔耐心，语速适中，像可靠的邻家哥哥。",
+        "cfg_scale": 2.5,
+    },
+    {
+        "id": "qinglang",
+        "label": "清朗少年",
+        "desc": "清爽阳光的少年音",
+        "instruction": "清朗干净的少年音，声音清爽明亮，语气阳光自然，语速适中，带一点少年感。",
+        "cfg_scale": 2.5,
+    },
+)
+
+
+def voice_preset_by_id(preset_id: str) -> Optional[dict[str, Any]]:
+    """按 id 取音色风格预设；找不到返回 None。"""
+    key = str(preset_id or "").strip()
+    for preset in VOICE_PRESETS:
+        if preset.get("id") == key:
+            return dict(preset)
+    return None
+
+
+def voice_preset_labels() -> list[str]:
+    """预设的中文标签（按定义顺序）。"""
+    return [str(p.get("label") or p.get("id") or "") for p in VOICE_PRESETS]
+
+
 # 4.9.4：由接入的模型自己判断是否发语音 —— 追加到本次 system prompt 末尾的「发语音能力」说明
 # （只进入本次请求，不写入 prompt 文件/聊天上下文）。AI 回复里带 [语音] 标记即用语音消息发送。
 AI_VOICE_HINT = (

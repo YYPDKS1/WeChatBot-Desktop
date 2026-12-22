@@ -74,7 +74,9 @@ def uses_deepseek_features(base_url: Any, model: Any = None) -> bool:
     if is_deepseek_base(base_url):
         return True
     model_text = str(model or "").strip().lower()
-    return model_text.startswith("deepseek")
+    # 第三方网关里的命名空间模型（如 siliconflow 的 deepseek-ai/DeepSeek-V3、openrouter 的
+    # deepseek/deepseek-chat）不是 DeepSeek 官方接口，不能给它们发 thinking / 服务端工具字段。
+    return model_text.startswith("deepseek") and "/" not in model_text
 
 
 def server_tools(*, web_search: bool = False, read_url: bool = False) -> list[dict[str, str]]:

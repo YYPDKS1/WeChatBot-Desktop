@@ -118,6 +118,10 @@ hiddenimports += [
     "app.imagegen",
     # 4.9.0 Breeze TTS 语音（语音消息 / 语音电话 / SenseVoice 识别）
     "app.voice",
+    # 4.10.0 全局 Agent / 设置三模式 / 多服务商模型列表
+    "app.wechat_agent",
+    "app.settings_modes",
+    "app.model_providers",
     "app.workspaces",
     "app.workspace_agent",
     "app.forum",

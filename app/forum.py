@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app import deepseek as deepseek_api
+from app import model_providers
 from app import paths
 from app.config_store import active_forum_settings, active_online_settings, load_config
 
@@ -234,7 +235,11 @@ def _chat_completion(
     api_key = str(settings.get("api_key") or "").strip()
     model_name = str(model if model is not None else (settings.get("model") or "")).strip()
     if not api_key:
-        raise AIUnavailableError("尚未配置可用的模型 API Key，请先在设置中填写")
+        # 4.10.0：本地部署（Ollama / LM Studio / vLLM 或 localhost 地址）允许不填 API Key
+        if base_url and model_providers.is_key_optional_base(base_url):
+            api_key = model_providers.NO_KEY_PLACEHOLDER
+        else:
+            raise AIUnavailableError("尚未配置可用的模型 API Key，请先在设置中填写")
     if not base_url:
         raise AIUnavailableError("尚未配置模型 API 地址（Base URL），请先在设置中填写")
     if not model_name:

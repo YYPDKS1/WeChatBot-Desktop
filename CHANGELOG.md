@@ -7,6 +7,27 @@
 - 由于修改范围广泛且深入，无法精确标注每处修改的具体日期
 - 所有修改均在2025年期间完成，遵循GPL-3.0许可证
 
+## v4.10.0 (2026年12月22日)
+- **全局 Agent：像真人一样用微信**
+  - 新增 `app/wechat_agent.py`：DeepSeek function calling 全局 Agent，12 个工具 `list_chats` / `get_chat_history` / `find_contact` / `send_message` / `send_voice` / `send_image` / `post_moment` / `get_moments` / `get_moment_interactions` / `start_voice_call` / `accept_friend_requests` / `remember_fact`；`WeChatGateway` 包装微信读写，发送类工具只允许「监听列表里的联系人 + 当前聊天」（越界返回「不在监听列表里…」），单次最多 12 次发送动作（`MAX_SEND_ACTIONS`）、40 次工具调用（`MAX_TOOL_CALLS`）、8 轮（`DEFAULT_MAX_ROUNDS`）。
+  - 两种触发入口：① 显式命令 `/全局`、`/全局任务`、`/全局助手`、`/agent`、`/wechat`、`/转告`、`/转达`、`/传话`（`parse_global_command`）与自然语言启发式 `is_global_request`（转告动词 / 监听名 + 目标动词 / 话题词；短纯数字名按边界匹配）；② 常规聊天的 system prompt 注入 `wechat_agent.global_agent_hint()`，模型在回复开头单独一行写 `[全局: 任务]`（兼容 `【全局：…】` / `[全局任务: …]` / `[转告: …]` / `[global: …]`）时由 `split_global_marker` 解析执行。
+  - `bot.py` 集成：`_handle_wechat_agent_message`（在 `_handle_global_brain_action` 之前接住转告 / 全局请求）、`_run_wechat_agent_task`（执行 + 摘要回发 + 写上下文与全局大脑）、`_wechat_agent_gateway`（回调 `send_voice` → `voice.send_voice_text`、`generate_image` → `imagegen.generate_image`、`remember` → 全局记忆、`publish_moment` → `_wechat_agent_post_moment` 复用九宫格与朋友圈发布流程）；`process_user_messages` 解析 `[全局: …]` 标记（先发正文，再执行任务，并把摘要写回上下文）；记忆片段回复里的标记只清理不执行。
+  - 图片是否发送、语音是否发送由模型自己决定（`send_image` 可传 `prompt` 生成新图、传 `image` 发工作区已有图片、都不传发最近一张图；`send_voice` 用当前音色与 Breeze 设置）。
+- **声音模块：音色风格预设**
+  - `app/voice.py` 新增 `VOICE_PRESETS`（7 个：温柔御姐 / 清甜少女 / 元气活力 / 知性女主播 / 清冷疏离 / 温暖男声 / 清朗少年，均含 `id` / `label` / `desc` / `instruction` / `cfg_scale=2.5`）与 `voice_preset_by_id()` / `voice_preset_labels()`。
+  - `ui/pages/settings_page.py` 语音卡片内新增「音色风格预设（点一下即可套用）」按钮行：点击即填入 `BREEZE_VOICE_INSTRUCTION` 并把 `BREEZE_CFG_SCALE` 设为 2.5，状态栏提示已套用，可继续修改，点「保存设置」生效。
+- **设置页：小白 / 普通 / 专家三种设置模式**
+  - 新增纯逻辑模块 `app/settings_modes.py`：`MODES` / `DEFAULT_MODE='普通'` / `normalize_mode`（含别名）/ `mode_rank` / `mode_at_least` / `FIELD_MIN_MODE`（小白 24 个核心字段、专家 45 个技术参数，其余默认普通）/ `MODEL_CARD_MIN_MODE` / `GROUP_CARD_MIN_MODE` / `EXTRA_WIDGET_MIN_MODE` / `field_visible` / `model_card_visible` / `group_card_visible` / `extra_visible` / `shows_advanced` / `visible_field_keys` / `mode_summary` / `check_consistency`。
+  - `app/config_schema.py` 新增 `SETTINGS_MODE`（`select`，选项 小白 / 普通 / 专家，默认 普通，`group='system'`）；设置页顶部新增「设置模式」切换条（三个互斥按钮 + 模式说明 + 保存提示），`_apply_settings_mode()` 按模式显隐字段、模型卡片、分组卡片与面板（生图卡片、自定义音色面板、工作区、备份恢复、恢复默认设置等；模型卡片的「服务商」下拉与「获取模型列表」属普通 / 专家模式）；专家模式自动展开全部「高级选项」；切换只改显示不改配置，保存后记住。
+- **模型接入：多服务商 · 自定义 API · 自动获取模型列表 · 测试连接**
+  - 新增 `app/model_providers.py`：`PROVIDERS` 21 个服务商预设——DeepSeek 官方（默认）、OpenAI、月之暗面 Kimi、智谱 GLM、阿里云百炼通义千问、硅基流动、OpenRouter、火山方舟豆包、百度千帆、腾讯混元、MiniMax、StepFun、Groq、Together、Fireworks、xAI Grok、Google Gemini（OpenAI 兼容），本机部署的 Ollama / LM Studio / vLLM（`key_optional=True`，免 API Key），以及最后的「自定义 API（高级）」（任意 OpenAI 兼容接口）；提供 `provider_by_id` / `provider_models` / `provider_is_key_optional` / `normalize_base_url` / `detect_provider`（`*.deepseek.com` → DeepSeek，预设地址容忍少写/多写 `/v1`，其余 → 自定义）/ `provider_label_for_base` / `is_key_optional_base`。
+  - `fetch_models(base_url, api_key)`：调用 `{base_url}/models` 自动获取模型列表（去重 + 排序；只有域名的自定义地址 404 时自动回退 `/v1/models`；本地服务空 Key 用占位 Key），失败抛 `ModelListError`——401 / 403 / 404 / 429 / 超时 / 连接失败等都有中文原因（`friendly_fetch_error`）。
+  - 设置 → 模型：每张卡片「服务商」下拉列出全部预设（普通 / 专家模式显示），切换即自动填好 API 地址并换上新服务商的候选模型（DeepSeek 官方仍按卡片限制：视觉 / 联网只用 `deepseek-flash`；本地部署预设暂无候选时先清空）；新增「获取模型列表」按钮（`_on_fetch_models_clicked` / `_finish_fetch_models`），后台线程请求 `/models`，成功后把模型填入「模型」下拉框（当前模型不在列表里就自动选第一个）并提示「已获取 N 个模型」；失败在卡片内显示中文原因；改地址 / 切服务商后旧结果自动作废。
+  - 「测试连接」按 API 地址显示服务商名：`DeepSeek 连接成功 · …`、`Ollama 本地 连接成功 · …`、`自定义 API 连接成功 · …`；缺 Key 时提示对应服务商需填写 API Key。
+  - `app/ai.py`、`app/wechat_agent.py`、`app/workspace_agent.py`、`app/forum.py`：本地部署服务商（Ollama 11434 / LM Studio 1234 / vLLM 8000 端口或对应预设）允许空 API Key，用占位 Key 请求；远程服务商仍需填写 Key。
+  - `app/deepseek.py`：`uses_deepseek_features` 不再把第三方命名空间模型（`deepseek-ai/DeepSeek-V3`、`deepseek/deepseek-chat`）当作 DeepSeek 官方接口，避免向第三方网关发送 `thinking` / 服务端工具字段。
+- 测试：新增 `tests/test_wechat_agent.py`（16 项：命令 / 标记 / 启发式正负例、网关读写工具、越界拦截、发送上限、无 Key 报错、`bot.py` 静态接线）、`tests/test_settings_modes.py`（10 项：三模式逻辑、字段 / 卡片 / 面板可见性、`VOICE_PRESETS` 校验、`SETTINGS_MODE` 存取与非法值校验、offscreen 界面切换与音色预设按钮）与 `tests/test_model_providers.py`（23 项：21 个服务商预设、`detect_provider` / `provider_label_for_base` / `is_key_optional_base`、`fetch_models` 成功 / 排序去重 / 404 回退 `/v1/models` / 401・403・500 / 空列表 / 连接失败 / 本地免 Key、`ai._client` 与 `ai.chat_once`・`ai.test_connection` 免 Key 本地服务商、offscreen 设置页服务商切换 / 获取模型列表校验 / 后台获取回填 / 模式可见性）；全量 483 项通过（2026-12-22）。
+- 文档：新增 `docs/GLOBAL_AGENT.md`、`docs/SETTINGS_MODES.md`、`docs/MODEL_PROVIDERS.md`；更新 `docs/VOICE.md`、`readme.md`、`使用说明.md`、`CHANGELOG.md`、官网 `website/` 及 `release\` 同名副本；版本 4.10.0。
 ## v4.9.4 (2026年12月22日)
 - **由接入的模型自己判断是否发语音（`[语音]` 标记）**
   - 根因：4.9.0 的语音回复只看 `VOICE_REPLY_MODE`（默认 `收到语音消息时` 只认收到的 `[语音消息]`），用户在文字里说「试着发个语音给我」时 `voice_reply=False`，AI 只能回文字（甚至口头假装发了语音）。另外实测语音发送链路本身正常（`send_voice_text` → Breeze TTS → VB-Cable → 微信「发送语音」成功）。

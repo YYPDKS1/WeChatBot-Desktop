@@ -12,7 +12,7 @@ from app import config_schema, config_store, contexts
 
 
 LEGACY_CONFIG = """# -*- coding: utf-8 -*-
-LISTEN_LIST = [['2', '角色1'], ['好友333', '角色1']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1']]
 DEEPSEEK_API_KEY = 'test-key'
 DEEPSEEK_BASE_URL = 'https://example.test/v1'
 MODEL = 'test-model'
@@ -150,9 +150,12 @@ class DesktopChatConfigTests(unittest.TestCase):
         self.assertEqual(cfg["DEEPSEEK_API_KEY"], "test-key")
         self.assertEqual(cfg["DEEPSEEK_BASE_URL"], "https://api.deepseek.com")
         self.assertEqual(cfg["CONFIG_SCHEMA_VERSION"], 3)
-        # Provider preset list is DeepSeek-only plus custom fallback.
+        # Provider presets: DeepSeek official first, common OpenAI-compatible providers, custom fallback last.
         ids = [p["id"] for p in config_schema.PROVIDERS]
-        self.assertEqual(ids, ["deepseek", "custom"])
+        self.assertEqual(ids[0], "deepseek")
+        self.assertEqual(ids[-1], "custom")
+        self.assertIn("openai", ids)
+        self.assertIn("ollama", ids)
         self.assertEqual(config_schema.PROVIDERS[0]["base_url"], "https://api.deepseek.com")
         self.assertIn("deepseek-flash", config_schema.PROVIDERS[0]["models"])
 
@@ -178,7 +181,7 @@ class DesktopChatConfigTests(unittest.TestCase):
         self._write_legacy()
         config_store.ensure_config_complete()
         self.assertEqual(contexts.get_chat_type("2"), "friend")
-        self.assertEqual(contexts.get_chat_type("好友333"), "friend")
+        self.assertEqual(contexts.get_chat_type("333"), "friend")
         self.assertEqual(contexts.get_chat_type("测试寝室群"), "group")
         display = contexts._display_content(
             "[2026-12-16 Wednesday 00:13:02] "

@@ -31,6 +31,7 @@ from app.config_store import (
     load_config,
 )
 from app.deepseek import WEB_SEARCH_TOOL, deepseek_extra, uses_deepseek_features
+from app import model_providers
 
 
 class AIError(RuntimeError):
@@ -85,10 +86,16 @@ def _friendly_error(exc: Exception) -> AIError:
 def _client(settings: dict[str, Any]) -> OpenAI:
     api_key = str(settings.get("api_key") or "").strip()
     base_url = str(settings.get("base_url") or "").strip()
-    if not api_key:
-        raise AIError("还没有配置 API Key，请先在「设置 → 模型」里填写。")
     if not base_url:
+        if not api_key:
+            raise AIError("还没有配置 API Key，请先在「设置 → 模型」里填写。")
         raise AIError("还没有配置 API 地址，请先在「设置 → 模型」里填写。")
+    if not api_key:
+        # 本地部署（Ollama / LM Studio / vLLM / localhost）无需 API Key，用占位 Key 请求。
+        if model_providers.is_key_optional_base(base_url):
+            api_key = model_providers.NO_KEY_PLACEHOLDER
+        else:
+            raise AIError("还没有配置 API Key，请先在「设置 → 模型」里填写。")
     try:
         return OpenAI(base_url=base_url, api_key=api_key, timeout=60.0, max_retries=0)
     except Exception as exc:  # malformed URL etc.
@@ -306,7 +313,7 @@ def test_connection(group: str = "chat") -> tuple[bool, str]:
     extra = ""
     if uses_deepseek_features(settings.get("base_url"), settings.get("model")) and group == "online":
         extra = " · 已启用 DeepSeek 联网工具"
-    return True, f"DeepSeek 连接成功 · {label}{extra} · 回复：{reply[:40]}"
+    return True, f"{model_providers.provider_label_for_base(settings.get('base_url'))} 连接成功 · {label}{extra} · 回复：{reply[:40]}"
 
 
 def generate_prompt(user_request: str) -> str:

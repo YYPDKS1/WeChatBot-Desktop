@@ -47,7 +47,7 @@ from tests.mock_deepseek import (  # noqa: E402
 # --------------------------------------------------------------------------- fixtures
 LEGACY_401_CONFIG = """# -*- coding: utf-8 -*-
 # WeChatBot 4.0.1 config (third-party endpoints)
-LISTEN_LIST = [['2', '角色1'], ['好友333', '角色1'], ['测试寝室群', '群'], ['测试群聊', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群'], ['AI聊天', '群']]
 
 DEEPSEEK_API_KEY = 'sk-old-third-party-chat'
 DEEPSEEK_BASE_URL = 'https://vg.v1api.cc/v1'
@@ -84,13 +84,13 @@ PRE_SEND_DELAY_MAX = 0.9
 MAX_SEGMENT_DELAY = 2.0
 GROUP_KEYWORD_LIST = ['自定义关键词']
 AUTO_MESSAGE = '自定义主动消息'
-CHAT_TYPE_OVERRIDES = {'测试寝室群': 'group', '测试群聊': 'group'}
+CHAT_TYPE_OVERRIDES = {'测试寝室群': 'group', 'AI聊天': 'group'}
 CUSTOM_KEEP_ME = 'preserved-user-value'
 CONFIG_SCHEMA_VERSION = 2
 """
 
 LEGACY_OFFICIAL_KEYS_CONFIG = """# -*- coding: utf-8 -*-
-LISTEN_LIST = [['2', '角色1'], ['好友333', '角色1'], ['测试寝室群', '群']]
+LISTEN_LIST = [['2', '角色1'], ['333', '角色1'], ['测试寝室群', '群']]
 DEEPSEEK_API_KEY = 'sk-legit-deepseek-chat'
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 MODEL = 'deepseek-v4-pro'
@@ -203,17 +203,27 @@ class DeepSeekHelperTests(unittest.TestCase):
         self.assertTrue(deepseek.has_server_tools([{"type": "deepseek_read_url"}]))
         self.assertFalse(deepseek.has_server_tools([{"type": "function"}]))
 
-    def test_schema_is_deepseek_only(self) -> None:
+    def test_schema_provider_presets(self) -> None:
+        # 4.10.0：服务商预设扩展为「DeepSeek 官方 + 常见 OpenAI 兼容服务商 + 自定义 API（最后一项）」
         provider_ids = [p["id"] for p in config_schema.PROVIDERS]
-        self.assertEqual(provider_ids, ["deepseek", "custom"])
+        self.assertEqual(provider_ids[0], "deepseek")
+        self.assertEqual(provider_ids[-1], "custom")
+        self.assertEqual(len(provider_ids), len(set(provider_ids)))
+        self.assertGreaterEqual(len(provider_ids), 15)
         deepseek_provider = config_schema.PROVIDERS[0]
         self.assertEqual(deepseek_provider["base_url"], OFFICIAL_BASE_URL)
         self.assertEqual(list(deepseek_provider["models"]), [FLASH_MODEL, PRO_MODEL])
-        self.assertEqual(config_schema.PROVIDERS[1]["base_url"], "")
-        # No third-party providers recommended anywhere in the presets.
+        self.assertEqual(config_schema.PROVIDERS[-1]["base_url"], "")
+        # Every non-custom preset has a label, an http(s) base url; local providers may leave the key empty.
+        for preset in config_schema.PROVIDERS[:-1]:
+            self.assertTrue(str(preset.get("label") or "").strip(), preset.get("id"))
+            self.assertTrue(str(preset.get("base_url") or "").startswith(("https://", "http://")), preset.get("id"))
+        key_optional = {p["id"] for p in config_schema.PROVIDERS if p.get("key_optional")}
+        self.assertIn("ollama", key_optional)
+        # 常见服务商都收录（OpenAI 兼容）
         preset_text = json.dumps(list(config_schema.PROVIDERS), ensure_ascii=False).lower()
-        for token in ("moonshot", "gpt-4o", "weapis", "siliconflow", "openai"):
-            self.assertNotIn(token, preset_text)
+        for token in ("openai", "moonshot", "siliconflow", "openrouter", "dashscope", "zhipu", "ollama", "groq", "custom"):
+            self.assertIn(token, preset_text)
         # Model choices: vision/online are flash-only.
         self.assertEqual(config_schema.GROUP_MODEL_CHOICES["chat"], (FLASH_MODEL, PRO_MODEL))
         self.assertEqual(config_schema.GROUP_MODEL_CHOICES["assistant"], (FLASH_MODEL, PRO_MODEL))
@@ -284,7 +294,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         # User data/preferences preserved, including extra listeners.
         self.assertEqual(
             cfg["LISTEN_LIST"],
-            [["2", "角色1"], ["好友333", "角色1"], ["测试寝室群", "群"], ["测试群聊", "群"]],
+            [["2", "角色1"], ["333", "角色1"], ["测试寝室群", "群"], ["AI聊天", "群"]],
         )
         self.assertEqual(cfg["MAX_GROUPS"], 33)
         self.assertEqual(cfg["MAX_TOKEN"], 8192)
@@ -297,7 +307,7 @@ class ConfigMigrationTests(_EnvMixin, unittest.TestCase):
         self.assertEqual(cfg["GROUP_KEYWORD_LIST"], ["自定义关键词"])
         self.assertEqual(cfg["AUTO_MESSAGE"], "自定义主动消息")
         self.assertEqual(cfg["CUSTOM_KEEP_ME"], "preserved-user-value")
-        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"测试寝室群": "group", "测试群聊": "group"})
+        self.assertEqual(cfg["CHAT_TYPE_OVERRIDES"], {"测试寝室群": "group", "AI聊天": "group"})
         self.assertTrue(cfg["ENABLE_ONLINE_API"])
         self.assertTrue(cfg["ENABLE_ASSISTANT_MODEL"])
 
@@ -728,7 +738,7 @@ class TestConnectionTests(_EnvMixin, unittest.TestCase):
         self.server.queue_reply("连接正常")
         ok, message = ai.test_connection("chat")
         self.assertTrue(ok, message)
-        self.assertIn("DeepSeek 连接成功", message)
+        self.assertIn("连接成功", message)  # 4.10.0：提示里的服务商名按 API 地址识别（mock 地址显示「自定义 API」）
         self.assertIn(FLASH_MODEL, message)
         self.assertIn("连接正常", message)
         req = self.server.last_request
@@ -742,7 +752,7 @@ class TestConnectionTests(_EnvMixin, unittest.TestCase):
         self.server.queue_reply("连接正常")
         ok, message = ai.test_connection("assistant")
         self.assertTrue(ok, message)
-        self.assertIn("DeepSeek 连接成功", message)
+        self.assertIn("连接成功", message)  # 4.10.0：提示里的服务商名按 API 地址识别（mock 地址显示「自定义 API」）
         req = self.server.last_request
         self.assertEqual(req["api_key"], TEST_API_KEY)
         self.assertEqual(req["json"]["model"], FLASH_MODEL)
@@ -752,7 +762,7 @@ class TestConnectionTests(_EnvMixin, unittest.TestCase):
     def test_vision_connection_sends_image_content_block(self) -> None:
         ok, message = ai.test_connection("vision")
         self.assertTrue(ok, message)
-        self.assertIn("DeepSeek 连接成功", message)
+        self.assertIn("连接成功", message)  # 4.10.0：提示里的服务商名按 API 地址识别（mock 地址显示「自定义 API」）
         self.assertIn(DEFAULT_IMAGE_REPLY, message)
         req = self.server.last_request
         payload = req["json"]
@@ -780,7 +790,7 @@ class TestConnectionTests(_EnvMixin, unittest.TestCase):
     def test_online_connection_sends_web_search_tool(self) -> None:
         ok, message = ai.test_connection("online")
         self.assertTrue(ok, message)
-        self.assertIn("DeepSeek 连接成功", message)
+        self.assertIn("连接成功", message)  # 4.10.0：提示里的服务商名按 API 地址识别（mock 地址显示「自定义 API」）
         self.assertIn("联网搜索", message)
         req = self.server.last_request
         payload = req["json"]
@@ -799,7 +809,7 @@ class TestConnectionTests(_EnvMixin, unittest.TestCase):
         self.server.queue_reply("连接正常")
         ok, message = ai.test_connection("forum")
         self.assertTrue(ok, message)
-        self.assertIn("DeepSeek 连接成功", message)
+        self.assertIn("连接成功", message)  # 4.10.0：提示里的服务商名按 API 地址识别（mock 地址显示「自定义 API」）
         req = self.server.last_request
         self.assertEqual(req["api_key"], TEST_API_KEY)
         self.assertEqual(req["json"]["model"], FLASH_MODEL)
